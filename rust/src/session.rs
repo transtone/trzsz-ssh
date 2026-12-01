@@ -110,20 +110,7 @@ pub async fn run(
 
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     if filter.is_none() {
-        std::thread::spawn(move || {
-            let mut stdin = std::io::stdin();
-            let mut buf = [0u8; 8192];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => return,
-                    Ok(n) => {
-                        if stdin_tx.send(buf[..n].to_vec()).is_err() {
-                            return;
-                        }
-                    }
-                }
-            }
-        });
+        spawn_stdin_pump(stdin_tx.clone());
     }
 
     loop {
@@ -131,6 +118,17 @@ pub async fn run(
             message = channel.wait() => {
                 match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        // The filter loop can stop on its own; never let that
+                        // freeze the session — fall back to pass-through.
+                        if filter.as_ref().is_some_and(|pump| !pump.alive()) {
+                            let _ = write!(
+                                stdout,
+                                "\r\ntssh: the trzsz filter stopped, continuing without file transfer\r\n"
+                            );
+                            let _ = stdout.flush();
+                            filter = None;
+                            spawn_stdin_pump(stdin_tx.clone());
+                        }
                         match filter.as_mut() {
                             Some(filter) => filter.feed(&data),
                             None => {
@@ -186,12 +184,32 @@ fn terminal_size() -> (u32, u32) {
         .unwrap_or((80, 24))
 }
 
+/// Turns keystrokes into channel chunks until stdin ends.
+fn spawn_stdin_pump(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// The filter on its own thread: server bytes go in through a channel, and
 /// what it wants to send back arrives on a tokio channel.
 struct FilterPump {
     inbound: Option<crossbeam_channel::Sender<Vec<u8>>>,
     requests: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Cleared when the filter loop ends on its own.
+    alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FilterPump {
@@ -232,15 +250,28 @@ impl FilterPump {
             }
         }
 
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let alive_thread = std::sync::Arc::clone(&alive);
         let thread = std::thread::spawn(move || {
             let _ = filter.run();
+            // Stop the filter's own input pump, then tell the session that its
+            // pass-through is gone.
+            filter.close();
+            alive_thread.store(false, std::sync::atomic::Ordering::SeqCst);
         });
 
         Ok(Self {
             inbound: Some(inbound_tx),
             requests: requests_rx,
             thread: Some(thread),
+            alive,
         })
+    }
+
+    /// False once the filter loop has stopped; the session then falls back to
+    /// plain pass-through instead of hanging.
+    fn alive(&self) -> bool {
+        self.alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Server bytes in, through the filter, out to the terminal.
