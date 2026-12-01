@@ -204,17 +204,16 @@ impl Overrides {
 }
 
 /// Keys `ssh2-config` does not model (`ProxyJump` / `ProxyCommand`) are kept in
-/// `unsupported_fields`; the last value wins, like ssh.
+/// `unsupported_fields` as the tokenized words of the line; join them back.
 fn unsupported(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
-    // `ssh2-config` stores these keys lowercased (`proxyjump`).
+    // `ssh2-config` stores these keys lowercased (`proxycommand`).
     let wanted = key.to_ascii_lowercase();
     params
         .unsupported_fields
         .iter()
         .find(|(name, _)| name.to_ascii_lowercase() == wanted)
-        .and_then(|(_, values)| values.last())
-        .cloned()
-        .filter(|value| !value.is_empty())
+        .map(|(_, words)| words.join(" "))
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn current_user() -> Option<String> {

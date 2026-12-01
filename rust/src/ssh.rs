@@ -130,8 +130,7 @@ impl SshConnection {
         config_file: &crate::config::SshConfigFile,
         verbose: bool,
     ) -> Result<Self> {
-        let mut jumps = jump_targets(options, config_file)?;
-        let first = jumps.first().cloned().unwrap_or_else(|| options.clone());
+        let jumps = jump_targets(options, config_file)?;
 
         let client_config = Arc::new(client::Config {
             inactivity_timeout: None,
@@ -150,14 +149,19 @@ impl SshConnection {
         }
 
         let mut handles: Vec<Handle<ClientHandler>> = Vec::new();
+
+        // hops first, then the target: the first entry is dialled directly (or
+        // through ProxyCommand), every later one rides the previous connection.
+        let mut chain = jumps;
+        chain.push(options.clone());
+        let first = chain.remove(0);
+
         let mut current = Some(connect_first(&client_config, &first, verbose).await?);
         if let Some(handle) = current.as_mut() {
             authenticate(handle, &first, verbose).await?;
         }
 
-        // Every remaining hop, then the target, rides the previous connection.
-        jumps.remove(0);
-        for target in jumps.iter().chain(std::iter::once(options)) {
+        for target in &chain {
             let channel = current
                 .as_ref()
                 .expect("current connection")

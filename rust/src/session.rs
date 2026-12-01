@@ -1,24 +1,52 @@
-//! Interactive session: pty negotiation, raw mode, the stdin pump and window
-//! resizes. Replaces the terminal half of `tssh/login.go`.
+//! Interactive session: pty negotiation, raw mode, the stdin pump, the output
+//! pump and window resizes. With trzsz enabled (the default for pty sessions)
+//! the bytes pass through a `TrzszFilter`, like `tssh/trzsz.go` does.
 
 use std::io::{IsTerminal, Read, Write};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use russh::ChannelMsg;
+use trzsz::filter::{FilterOptions, TrzszFilter};
 
+use crate::bridge::{ChannelReader, ChannelWriter};
 use crate::ssh::SshConnection;
+
+/// Session knobs coming from the CLI.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionOptions {
+    pub force_tty: bool,
+    pub disable_tty: bool,
+    pub trzsz: bool,
+    pub zmodem: bool,
+    pub drag_file: bool,
+    pub osc52: bool,
+    pub trace_log: bool,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            force_tty: false,
+            disable_tty: false,
+            trzsz: true,
+            zmodem: false,
+            drag_file: false,
+            osc52: false,
+            trace_log: false,
+        }
+    }
+}
 
 /// Opens the pty (unless disabled), runs the shell or the command, and pumps
 /// both directions until the channel closes.
 pub async fn run(
     connection: SshConnection,
     command: Option<String>,
-    force_tty: bool,
-    disable_tty: bool,
+    options: SessionOptions,
 ) -> Result<i32> {
     let stdin_is_tty = std::io::stdin().is_terminal();
-    let want_pty = !disable_tty && (force_tty || stdin_is_tty || command.is_none());
+    let want_pty = !options.disable_tty && (options.force_tty || stdin_is_tty || command.is_none());
 
     let (cols, rows) = terminal_size();
     if want_pty {
@@ -44,24 +72,7 @@ pub async fn run(
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();
 
-    // Blocking stdin → async channel.
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 8192];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => return,
-                Ok(n) => {
-                    if input_tx.send(buf[..n].to_vec()).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    // Polling thread → async channel, only meaningful with a pty.
+    // Pole the terminal size; only meaningful with a pty.
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     if want_pty {
         std::thread::spawn(move || {
@@ -83,13 +94,44 @@ pub async fn run(
     let mut exit_status: Option<u32> = None;
     let mut stdout = std::io::stdout();
 
+    // with trzsz: the filter owns stdin, and every request it makes travels to
+    // the server through `requests`.
+    let mut filter = if want_pty && options.trzsz {
+        Some(FilterPump::spawn(cols, options)?)
+    } else {
+        None
+    };
+
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    if filter.is_none() {
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 8192];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if stdin_tx.send(buf[..n].to_vec()).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     loop {
         tokio::select! {
             message = channel.wait() => {
                 match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        let _ = stdout.write_all(&data);
-                        let _ = stdout.flush();
+                        match filter.as_mut() {
+                            Some(filter) => filter.feed(&data),
+                            None => {
+                                let _ = stdout.write_all(&data);
+                                let _ = stdout.flush();
+                            }
+                        }
                     }
                     Some(ChannelMsg::ExitStatus { exit_status: status }) => {
                         exit_status = Some(status);
@@ -98,11 +140,22 @@ pub async fn run(
                     _ => {}
                 }
             }
-            Some(chunk) = input_rx.recv() => {
+            Some(chunk) = stdin_rx.recv() => {
                 channel
                     .data(&chunk[..])
                     .await
                     .context("send input to the remote side")?;
+            }
+            Some(chunk) = async {
+                match filter.as_mut() {
+                    Some(filter) => filter.next_request().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                channel
+                    .data(&chunk[..])
+                    .await
+                    .context("send filter output to the remote side")?;
             }
             Some(size) = resize_rx.recv() => {
                 let _ = channel.window_change(size.0, size.1, 0, 0).await;
@@ -110,6 +163,11 @@ pub async fn run(
         }
     }
 
+    // Dropping the inbound sender ends the filter's reader (EOF); joining it
+    // lets it flush whatever it still holds.
+    if let Some(filter) = filter {
+        filter.finish();
+    }
     if raw {
         let _ = crossterm::terminal::disable_raw_mode();
     }
@@ -120,4 +178,62 @@ fn terminal_size() -> (u32, u32) {
     crossterm::terminal::size()
         .map(|(cols, rows)| (u32::from(cols), u32::from(rows)))
         .unwrap_or((80, 24))
+}
+
+/// The filter on its own thread: server bytes go in through a channel, and
+/// what it wants to send back arrives on a tokio channel.
+struct FilterPump {
+    inbound: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FilterPump {
+    fn spawn(cols: u32, options: SessionOptions) -> Result<Self> {
+        let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+        let mut filter = TrzszFilter::new(
+            Box::new(std::io::stdin()),
+            Box::new(std::io::stdout()),
+            Box::new(ChannelWriter::new(requests_tx)),
+            Box::new(ChannelReader::new(inbound_rx)),
+            FilterOptions {
+                detect_trace_log: options.trace_log,
+                enable_zmodem: options.zmodem,
+                enable_drag_file: options.drag_file,
+                enable_osc52: options.osc52,
+                terminal_columns: cols as u16,
+            },
+        );
+        let thread = std::thread::spawn(move || {
+            let _ = filter.run();
+        });
+
+        Ok(Self {
+            inbound: Some(inbound_tx),
+            requests: requests_rx,
+            thread: Some(thread),
+        })
+    }
+
+    /// Server bytes in, through the filter, out to the terminal.
+    fn feed(&self, data: &[u8]) {
+        if let Some(tx) = &self.inbound {
+            let _ = tx.send(data.to_vec());
+        }
+    }
+
+    /// What the filter wants to send to the server.
+    async fn next_request(&mut self) -> Option<Vec<u8>> {
+        self.requests.recv().await
+    }
+
+    /// Close the input side and wait for the filter to drain.
+    fn finish(mut self) {
+        self.inbound = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }

@@ -7,7 +7,7 @@ use clap::Parser;
 
 use tssh::args::Args;
 use tssh::config::SshConfigFile;
-use tssh::session;
+use tssh::session::{self, SessionOptions};
 use tssh::ssh::{ConnectOptions, HostKeyPolicy, SshConnection};
 use tssh::version;
 
@@ -75,7 +75,20 @@ fn run(args: Args) -> anyhow::Result<i32> {
         .build()?;
     runtime.block_on(async move {
         let connection = SshConnection::open(&options, &config, args.debug).await?;
-        session::run(connection, command, args.force_tty, args.disable_tty).await
+        session::run(
+            connection,
+            command,
+            SessionOptions {
+                force_tty: args.force_tty,
+                disable_tty: args.disable_tty,
+                trzsz: true,
+                zmodem: args.zmodem,
+                drag_file: args.drag_file,
+                osc52: true,
+                trace_log: args.trace_log,
+            },
+        )
+        .await
     })
 }
 
