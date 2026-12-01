@@ -1,0 +1,236 @@
+//! `~/.ssh/config` resolution: parse it with `ssh2-config`, then apply the
+//! command line (`-p`, `-l`, `-i`, `-o key=value`) on top, the way `ssh` does.
+
+use std::io::BufReader;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow};
+
+use crate::args::Args;
+use crate::destination::Destination;
+
+/// What one connection needs, after merging the config file and the CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHost {
+    /// The name as typed (`alias` in the config, or the host itself).
+    pub alias: String,
+    pub host_name: String,
+    pub user: String,
+    pub port: u16,
+    pub identity_files: Vec<PathBuf>,
+    pub proxy_jump: Option<String>,
+    pub proxy_command: Option<String>,
+}
+
+impl ResolvedHost {
+    /// `user@host:port`, for messages.
+    pub fn target(&self) -> String {
+        format!("{}@{}:{}", self.user, self.host_name, self.port)
+    }
+}
+
+/// Parsed `ssh_config`. Unknown keys are tolerated (`AllowUnknownFields`): the
+/// file usually contains options meant for OpenSSH.
+pub struct SshConfigFile {
+    config: ssh2_config::SshConfig,
+}
+
+impl SshConfigFile {
+    /// Reads `-F path`, else `~/.ssh/config`, else an empty configuration.
+    pub fn load(path: Option<&str>) -> Result<Self> {
+        let file = match path {
+            Some(path) => PathBuf::from(path),
+            None => match dirs::home_dir() {
+                Some(home) => home.join(".ssh").join("config"),
+                None => return Ok(Self::empty()),
+            },
+        };
+        if !file.exists() {
+            if path.is_some() {
+                return Err(anyhow!("config file [{}] not found", file.display()));
+            }
+            return Ok(Self::empty());
+        }
+
+        let mut reader = BufReader::new(
+            std::fs::File::open(&file)
+                .with_context(|| format!("open config file [{}]", file.display()))?,
+        );
+        let config = ssh2_config::SshConfig::default()
+            .parse(
+                &mut reader,
+                ssh2_config::ParseRule::ALLOW_UNKNOWN_FIELDS
+                    | ssh2_config::ParseRule::ALLOW_UNSUPPORTED_FIELDS,
+            )
+            .map_err(|e| anyhow!("parse config file [{}]: {e}", file.display()))?;
+        Ok(Self { config })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            config: ssh2_config::SshConfig::default(),
+        }
+    }
+
+    /// Every `Host` name in the file, in order, without wildcards.
+    pub fn host_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for host in self.config.get_hosts() {
+            for pattern in host.pattern.iter() {
+                let pattern = pattern.to_string();
+                if pattern.contains('*') || pattern.contains('?') || pattern.contains('!') {
+                    continue;
+                }
+                if !names.contains(&pattern) {
+                    names.push(pattern);
+                }
+            }
+        }
+        names
+    }
+
+    pub fn query(&self, alias: &str) -> ssh2_config::HostParams {
+        self.config.query(alias)
+    }
+
+    /// Resolves `destination` (alias or `[user@]host[:port]`) with the CLI
+    /// overrides applied: `-o` first, then the dedicated flags, then the
+    /// remaining config values and finally the built-in defaults.
+    pub fn resolve(&self, destination: &str, args: &Args) -> Result<ResolvedHost> {
+        let parsed = Destination::parse(destination).map_err(|e| anyhow!(e))?;
+
+        // Is the destination an alias? `ssh` asks the config for it either way;
+        // for a bare host the config usually has no matching Host block.
+        let params = self.query(&parsed.host);
+
+        let mut overrides = Overrides::default();
+        for option in &args.option {
+            overrides.apply_option(option)?;
+        }
+        if let Some(port) = args.port {
+            overrides.port = Some(port);
+        }
+        if let Some(user) = &args.login_name {
+            overrides.user = Some(user.clone());
+        }
+        if !args.identity.is_empty() {
+            overrides.identity_files = args.identity.iter().map(PathBuf::from).collect();
+        }
+        if let Some(jump) = &args.proxy_jump {
+            overrides.proxy_jump = Some(jump.clone());
+        }
+
+        let alias = parsed.host.clone();
+        let host_name = overrides
+            .host_name
+            .clone()
+            .or_else(|| params.host_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| alias.clone());
+        let user = overrides
+            .user
+            .clone()
+            .or(parsed.user.clone())
+            .or_else(|| params.user.clone())
+            .or_else(current_user)
+            .ok_or_else(|| anyhow!("cannot determine the login user"))?;
+        let port = overrides.port.or(parsed.port).or(params.port).unwrap_or(22);
+        let identity_files = if overrides.identity_files.is_empty() {
+            params.identity_file.clone().unwrap_or_default()
+        } else {
+            overrides.identity_files.clone()
+        };
+
+        Ok(ResolvedHost {
+            alias,
+            host_name,
+            user,
+            port,
+            identity_files,
+            proxy_jump: overrides
+                .proxy_jump
+                .clone()
+                .or_else(|| unsupported(&params, "ProxyJump")),
+            proxy_command: overrides
+                .proxy_command
+                .clone()
+                .or_else(|| unsupported(&params, "ProxyCommand")),
+        })
+    }
+}
+
+/// `-o key=value` overrides that we understand.
+#[derive(Debug, Default)]
+struct Overrides {
+    host_name: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    identity_files: Vec<PathBuf>,
+    proxy_jump: Option<String>,
+    proxy_command: Option<String>,
+}
+
+impl Overrides {
+    fn apply_option(&mut self, option: &str) -> Result<()> {
+        let (key, value) = option
+            .split_once('=')
+            .ok_or_else(|| anyhow!("option [{option}] is not key=value"))?;
+        let value = value.trim().trim_matches('"').to_string();
+        match key.trim().to_ascii_lowercase().as_str() {
+            "hostname" => self.host_name = Some(value),
+            "user" => self.user = Some(value),
+            "port" => {
+                self.port = Some(
+                    value
+                        .parse()
+                        .map_err(|_| anyhow!("invalid port [{value}] in -o Port"))?,
+                )
+            }
+            "identityfile" | "identity_file" => self.identity_files.push(PathBuf::from(value)),
+            "proxyjump" | "proxy_jump" => self.proxy_jump = Some(value),
+            // `none` is how ssh spells "no proxy command".
+            "proxycommand" | "proxy_command" => {
+                self.proxy_command = if value.eq_ignore_ascii_case("none") {
+                    None
+                } else {
+                    Some(value)
+                }
+            }
+            // Accepted and ignored for now; the rest of the CLI is what matters.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Keys `ssh2-config` does not model (`ProxyJump` / `ProxyCommand`) are kept in
+/// `unsupported_fields`; the last value wins, like ssh.
+fn unsupported(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
+    // `ssh2-config` stores these keys lowercased (`proxyjump`).
+    let wanted = key.to_ascii_lowercase();
+    params
+        .unsupported_fields
+        .iter()
+        .find(|(name, _)| name.to_ascii_lowercase() == wanted)
+        .and_then(|(_, values)| values.last())
+        .cloned()
+        .filter(|value| !value.is_empty())
+}
+
+fn current_user() -> Option<String> {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|user| !user.is_empty())
+}
+
+/// Expands a leading `~/` in an identity file path.
+pub fn expand_home(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    path.to_path_buf()
+}

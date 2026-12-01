@@ -1,0 +1,49 @@
+# tssh (Rust)
+
+Rust implementation of tssh, in progress. The Go sources at the repository root
+stay as the reference for behaviour and option names; this crate is where the
+Rust implementation grows until it replaces them.
+
+## Status
+
+| Area | State |
+|---|---|
+| CLI (`ssh`-compatible flags + tssh extensions) | parsed; flags that are not implemented yet are reported instead of ignored |
+| `~/.ssh/config` resolution (`Host`, wildcards, `-F`, `-o`, `-p`, `-l`, `-i`, `ProxyJump`, `ProxyCommand`) | done |
+| `-v` / `-V` / `--list-hosts` | done |
+| SSH transport (connect, host keys, auth, pty, shell/exec) | **next** |
+| trzsz integration, port forwards, UDP mode, tools, TUI host picker | later |
+
+`tssh <destination>` currently resolves everything and then exits with
+"connecting … is not implemented yet".
+
+## Build
+
+```bash
+cd rust
+cargo build --release      # target/release/tssh
+cargo test                 # unit tests (CLI, destination parsing, config resolution)
+```
+
+## Layout
+
+```
+src/
+  args.rs         # clap definition mirroring tssh/args.go
+  config.rs       # ~/.ssh/config + -o/-p/-l/-i resolution
+  destination.rs  # [user@]host[:port], IPv6 forms
+  version.rs      # -v / -V strings
+  bin/tssh.rs     # entry point
+tests/
+  config.rs       # alias / wildcard / override precedence
+```
+
+## Dependency choices
+
+| Go | Rust |
+|---|---|
+| `golang.org/x/crypto/ssh` | [`russh`](https://crates.io/crates/russh) (pure Rust, async) |
+| `github.com/trzsz/ssh_config` | `ssh2-config` for the standard keys; `ProxyJump` / `ProxyCommand` are read from its `unsupported_fields` |
+| `github.com/trzsz/go-arg` | `clap` |
+| `charm.land/bubbletea` | `ratatui` (later, for the host picker) |
+| `github.com/trzsz/trzsz-go` | the `trzsz` crate of the sibling project |

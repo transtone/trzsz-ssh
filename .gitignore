@@ -25,3 +25,6 @@ debian/files
 
 dist/
 vendor/
+/rust/target/
+# in/ is ignored for Go artifacts; the Rust crate keeps sources there
+!/rust/src/bin/
