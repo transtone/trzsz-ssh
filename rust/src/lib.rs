@@ -4,6 +4,7 @@ pub mod args;
 pub mod bridge;
 pub mod config;
 pub mod destination;
+pub mod picker;
 pub mod proxy;
 pub mod session;
 pub mod ssh;

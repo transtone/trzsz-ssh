@@ -42,8 +42,21 @@ fn run(args: Args) -> anyhow::Result<i32> {
         return Ok(0);
     }
 
-    let Some(destination) = args.destination.clone() else {
-        anyhow::bail!("no destination given (try `tssh --help`)");
+    let destination = match args.destination.clone() {
+        Some(destination) => destination,
+        None => {
+            // No destination: show the picker, like tssh does. It needs a real
+            // terminal on both ends.
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                anyhow::bail!("no destination given (try `tssh --help`)");
+            }
+            let hosts = config.host_names();
+            match tssh::picker::pick(hosts)? {
+                tssh::picker::Choice::Host(host) => host,
+                tssh::picker::Choice::Cancelled => return Ok(0),
+            }
+        }
     };
 
     let unimplemented = args.unimplemented_flags();

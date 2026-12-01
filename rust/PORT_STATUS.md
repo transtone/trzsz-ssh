@@ -15,7 +15,7 @@
 | 认证 | `auth_method.go` (529)、`keys.go` (586)、`agent*.go` (252)、`krb5*.go` (394)、`otp.go` (76)、`algos.go` (176) | 🟡 `-i` / `~/.ssh/id_*` / agent(unix) / 密码；**缺 keyboard-interactive（2FA）、OTP、证书认证、Kerberos（GSSAPI）、Windows Pageant、密钥选择与 passphrase 缓存、`-A/-a` agent 转发** | `src/ssh.rs` |
 | 主机密钥 | `known_hosts.go` (426) | 🟡 校验 + `accept-new` 记录 + 变更拒绝；**缺 `--remove-host-key`、`UpdateHostKeys`、hashed known_hosts、`HostKeyAlias`** | `src/ssh.rs` |
 | 终端控制 | `term_unix.go` (818)、`term_windows.go` (406)、`console.go` (254)、`ctrl_unix.go` (467)、`ctrl_windows.go` (72)、`stdio.go` (264) | 🟡 raw mode、窗口尺寸/变更；**缺信号转发（SIGWINCH/SIGINT 语义）、Windows 控制台细节、stdio 模式** | `src/session.rs` |
-| 主机选择 TUI | `prompt.go` (703)、`internal/table` (838)、`theme.go` (309)、`lang.go` (123) | ⬜ 交互式选主机、搜索、历史、分组、主题 —— 计划用 `ratatui` 重写 | — |
+| 主机选择 TUI | `prompt.go` (703)、`internal/table` (838)、`theme.go` (309)、`lang.go` (123) | 🟡 `ratatui` 最小版：输入过滤、↑/↓、Enter 连接、Esc 退出（`src/picker.rs`）；缺历史、分组、主题 | `src/picker.rs` |
 | 终端复用集成 | `tmgr.go` (84)、`tmgr_tmux.go` (214)、`tmgr_iterm2.go` (171)、`tmgr_wt.go` (180)、`tmuxcc.go` (251)、`notif.go` (520) | ⬜ tmux/iTerm2/Windows Terminal 标题与标签、`tmux -CC`、桌面通知 | — |
 | 端口转发 | `forward.go` (488)、`forward_tcp.go` (383)、`forward_udp.go` (583)、`forward_x11.go` (296)、`xauth.go` (192) | ⬜ `-L/-R/-D/-W/-X/-Y/-g`、X11、socks5 | — |
 | UDP 加速 | `udp.go` (683)、`mux_proxy.go` (1126)、`mux_proto.go` (389)、`mux_master.go` (323)、`mux_ctrl.go` (157)、`attach.go` (441)、`waypipe.go` (248)、`dns.go` (709) | ⬜ tsshd/QUIC/KCP/smux、`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
@@ -35,7 +35,7 @@
 
 1. ✅ ProxyJump 跳板链 / ProxyCommand
 2. ✅ trzsz 集成（filter 接入、`--upload-file`/`--download-path`）
-3. **主机选择 TUI**（`ratatui`）—— 交互体验主体。
+3. **主机选择 TUI**（`ratatui`）—— 🟡 最小版已完成：过滤、上下选择、回车连接、Esc 退出；缺历史、分组、主题、`--prev-session`。
 4. 端口转发（`-L/-R/-D/-W`）。
 5. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
 6. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。

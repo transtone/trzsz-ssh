@@ -13,7 +13,8 @@ Rust implementation grows until it replaces them.
 | `-v` / `-V` / `--list-hosts` | done |
 | SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
 | trzsz: pty sessions run through a `TrzszFilter` (the `trzsz` crate); `--upload-file`, `--download-path`, `--zmodem / --dragfile / --tracelog / --osc52` wired | wired (needs a host running `trz` / `tsz` to exercise a transfer) |
-| agent forwarding, one-shot upload/download, port forwards, UDP mode, tools, TUI host picker | later |
+| host picker when no destination is given (`ratatui`: type to filter, `Up`/`Down`, `Enter`, `Esc`) | minimal (history, groups, themes still missing) |
+| agent forwarding, drag key hookup, port forwards, UDP mode, tools | later |
 
 `tssh <destination>` connects and runs a shell (or the given command), with
 agent / key / password authentication. Passphrase and password prompts are
@@ -52,5 +53,5 @@ tests/
 | `golang.org/x/crypto/ssh` | [`russh`](https://crates.io/crates/russh) (pure Rust, async) |
 | `github.com/trzsz/ssh_config` | `ssh2-config` for the standard keys; `ProxyJump` / `ProxyCommand` are read from its `unsupported_fields` |
 | `github.com/trzsz/go-arg` | `clap` |
-| `charm.land/bubbletea` | `ratatui` (later, for the host picker) |
+| `charm.land/bubbletea` | `ratatui` (host picker) |
 | `github.com/trzsz/trzsz-go` | the `trzsz` crate of the sibling project |
