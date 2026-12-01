@@ -1,5 +1,5 @@
-//! `tssh` entry point. This first slice wires the CLI, the `~/.ssh/config`
-//! resolution and the version/tool commands; the SSH transport lands next.
+//! `tssh` entry point: parse the CLI, resolve the destination and run the
+//! session.
 
 use std::process::ExitCode;
 
@@ -7,6 +7,8 @@ use clap::Parser;
 
 use tssh::args::Args;
 use tssh::config::SshConfigFile;
+use tssh::session;
+use tssh::ssh::{ConnectOptions, HostKeyPolicy, SshConnection};
 use tssh::version;
 
 fn main() -> ExitCode {
@@ -21,21 +23,23 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if let Err(err) = run(args) {
-        eprintln!("tssh: {err}");
-        return ExitCode::from(1);
+    match run(args) {
+        Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
+        Err(err) => {
+            eprintln!("tssh: {err}");
+            ExitCode::from(1)
+        }
     }
-    ExitCode::SUCCESS
 }
 
-fn run(args: Args) -> anyhow::Result<()> {
+fn run(args: Args) -> anyhow::Result<i32> {
     let config = SshConfigFile::load(args.config_file.as_deref())?;
 
     if args.list_hosts {
         for host in config.host_names() {
             println!("{host}");
         }
-        return Ok(());
+        return Ok(0);
     }
 
     let Some(destination) = args.destination.clone() else {
@@ -62,8 +66,42 @@ fn run(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    anyhow::bail!(
-        "connecting to {} is not implemented yet (CLI and config resolution are in place)",
-        host.target()
-    )
+    let policy = host_key_policy(&args);
+    let options = ConnectOptions::from_resolved(&host, policy);
+    let command = command_line(&args);
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let connection = SshConnection::open(&options, args.debug).await?;
+        session::run(connection, command, args.force_tty, args.disable_tty).await
+    })
+}
+
+/// `[command [arguments...]]` joined the way `ssh` passes it to the remote shell.
+fn command_line(args: &Args) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(command) = &args.command {
+        parts.push(command.clone());
+    }
+    parts.extend(args.arguments.iter().cloned());
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+/// `-o StrictHostKeyChecking=...`, defaulting to accept-new like OpenSSH 8+.
+fn host_key_policy(args: &Args) -> HostKeyPolicy {
+    for option in &args.option {
+        if let Some((key, value)) = option.split_once('=')
+            && key.trim().eq_ignore_ascii_case("StrictHostKeyChecking")
+            && let Some(policy) = HostKeyPolicy::parse(value)
+        {
+            return policy;
+        }
+    }
+    HostKeyPolicy::AcceptNew
 }

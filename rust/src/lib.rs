@@ -3,4 +3,6 @@
 pub mod args;
 pub mod config;
 pub mod destination;
+pub mod session;
+pub mod ssh;
 pub mod version;

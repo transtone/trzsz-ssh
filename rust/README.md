@@ -11,11 +11,15 @@ Rust implementation grows until it replaces them.
 | CLI (`ssh`-compatible flags + tssh extensions) | parsed; flags that are not implemented yet are reported instead of ignored |
 | `~/.ssh/config` resolution (`Host`, wildcards, `-F`, `-o`, `-p`, `-l`, `-i`, `ProxyJump`, `ProxyCommand`) | done |
 | `-v` / `-V` / `--list-hosts` | done |
-| SSH transport (connect, host keys, auth, pty, shell/exec) | **next** |
-| trzsz integration, port forwards, UDP mode, tools, TUI host picker | later |
+| SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
+| ProxyJump / ProxyCommand chains, agent forwarding, trzsz integration, port forwards, UDP mode, tools, TUI host picker | later |
 
-`tssh <destination>` currently resolves everything and then exits with
-"connecting … is not implemented yet".
+`tssh <destination>` connects and runs a shell (or the given command), with
+agent / key / password authentication. Passphrase and password prompts are
+skipped when stdin is not a tty.
+
+Next: jump hosts, then the trzsz filter (the `trzsz` crate of the sibling
+project).
 
 ## Build
 
@@ -32,6 +36,8 @@ src/
   args.rs         # clap definition mirroring tssh/args.go
   config.rs       # ~/.ssh/config + -o/-p/-l/-i resolution
   destination.rs  # [user@]host[:port], IPv6 forms
+  ssh.rs          # connect, known_hosts, auth, session channel
+  session.rs      # pty, raw mode, stdin/stdout pumps, resize
   version.rs      # -v / -V strings
   bin/tssh.rs     # entry point
 tests/
