@@ -97,7 +97,8 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 upload_files: args.upload_file.clone(),
                 download_path: args.download_path.clone(),
                 zmodem: args.zmodem,
-                drag_file: args.drag_file,
+                // Go enables drag-and-drop uploads by default.
+                drag_file: true,
                 osc52: true,
                 trace_log: args.trace_log,
                 ..SessionOptions::new()
