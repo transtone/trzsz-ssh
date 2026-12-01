@@ -19,7 +19,7 @@
 | 终端复用集成 | `tmgr.go` (84)、`tmgr_tmux.go` (214)、`tmgr_iterm2.go` (171)、`tmgr_wt.go` (180)、`tmuxcc.go` (251)、`notif.go` (520) | ⬜ tmux/iTerm2/Windows Terminal 标题与标签、`tmux -CC`、桌面通知 | — |
 | 端口转发 | `forward.go` (488)、`forward_tcp.go` (383)、`forward_udp.go` (583)、`forward_x11.go` (296)、`xauth.go` (192) | ⬜ `-L/-R/-D/-W/-X/-Y/-g`、X11、socks5 | — |
 | UDP 加速 | `udp.go` (683)、`mux_proxy.go` (1126)、`mux_proto.go` (389)、`mux_master.go` (323)、`mux_ctrl.go` (157)、`attach.go` (441)、`waypipe.go` (248)、`dns.go` (709) | ⬜ tsshd/QUIC/KCP/smux、`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
-| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | 🟡 `TrzszFilter` 接入 pty 会话（`src/bridge.rs` 桥接）、`--upload-file`/`--download-path`/`--zmodem`/`--dragfile`/`--tracelog`/`--osc52` 已通；传输后不再卡死（trzsz 1.2.7），过滤器异常退出时降级为直通；**缺 `--relay/--client`（跨机中转）、拖拽按键钩子的显式接线** | `src/session.rs`、`src/bridge.rs` |
+| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | 🟡 `TrzszFilter` 接入 pty 会话（`src/bridge.rs` 桥接）、**隧道已接通**（`direct-tcpip` → 服务器 `127.0.0.1:<port>`，zellij / tmux 里也能传）、`--upload-file`/`--download-path`/`--zmodem`/`--dragfile`/`--tracelog`/`--osc52` 已通；传输后不卡死（trzsz 1.2.7），过滤器异常退出时降级为直通；**缺 `--relay/--client`（跨机中转）、拖拽按键钩子的显式接线** | `src/session.rs`、`src/bridge.rs` |
 | 工具命令 | `tools.go` (560)、`tools_install.go` (671)、`tools_new_host.go` (230)、`tools_enc_secret.go` (57)、`tools_list_hosts.go` (54) | 🟡 只有基础 `--list-hosts` | `src/bin/tssh.rs` |
 | 自动化 | `expect.go` (624) | ⬜ `--expect` 交互脚本 | — |
 | 平台工具 | `util_unix.go` (107)、`util_windows.go` (159)、`util_darwin.go` (160)、`internal/ssh/bcrypt_pbkdf.go` (94) | 🟡 `expand_home`、`current_user`；其余未开始 | `src/config.rs` |
@@ -39,4 +39,5 @@
 4. 端口转发（`-L/-R/-D/-W`）。
 5. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
 6. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。
+
 
