@@ -43,6 +43,10 @@ pub struct ConnectOptions {
     pub host_key_policy: HostKeyPolicy,
     /// Injected password (tests); otherwise the user is prompted.
     pub password: Option<String>,
+    /// `ProxyJump` list (`user@host:port,...`), nearest hop first.
+    pub proxy_jump: Option<String>,
+    /// `ProxyCommand` for this hop.
+    pub proxy_command: Option<String>,
 }
 
 impl ConnectOptions {
@@ -58,6 +62,8 @@ impl ConnectOptions {
                 .collect(),
             host_key_policy,
             password: None,
+            proxy_jump: host.proxy_jump.clone(),
+            proxy_command: host.proxy_command.clone(),
         }
     }
 }
@@ -108,38 +114,159 @@ impl client::Handler for ClientHandler {
 pub struct SshConnection {
     pub handle: Handle<ClientHandler>,
     pub channel: russh::Channel<Msg>,
+    /// Jump hosts stay alive for as long as the session does: the target's
+    /// transport runs inside their channels.
+    _jumps: Vec<Handle<ClientHandler>>,
 }
 
 impl SshConnection {
-    /// Connects, verifies the host key and authenticates.
-    pub async fn open(options: &ConnectOptions, verbose: bool) -> Result<Self> {
-        let handler = ClientHandler {
-            host: options.host.clone(),
-            port: options.port,
-            policy: options.host_key_policy,
-        };
-        let config = Arc::new(client::Config {
+    /// Connects, verifies the host keys, authenticates, and opens a session.
+    ///
+    /// With `ProxyJump` the connection is built hop by hop: SSH to the first
+    /// jump host, then a `direct-tcpip` channel to the next one, and finally to
+    /// the target. `ProxyCommand` replaces the TCP connect of the first hop.
+    pub async fn open(
+        options: &ConnectOptions,
+        config_file: &crate::config::SshConfigFile,
+        verbose: bool,
+    ) -> Result<Self> {
+        let mut jumps = jump_targets(options, config_file)?;
+        let first = jumps.first().cloned().unwrap_or_else(|| options.clone());
+
+        let client_config = Arc::new(client::Config {
             inactivity_timeout: None,
             ..Default::default()
         });
 
         if verbose {
+            for hop in &jumps {
+                eprintln!("tssh: jump host {}", target_of(hop));
+            }
             eprintln!(
-                "tssh: connecting to {}:{} as {}",
-                options.host, options.port, options.user
+                "tssh: connecting to {} as {}",
+                target_of(options),
+                options.user
             );
         }
-        let mut handle = client::connect(config, (options.host.as_str(), options.port), handler)
-            .await
-            .with_context(|| format!("connect to {}:{}", options.host, options.port))?;
 
-        authenticate(&mut handle, options, verbose).await?;
+        let mut handles: Vec<Handle<ClientHandler>> = Vec::new();
+        let mut current = Some(connect_first(&client_config, &first, verbose).await?);
+        if let Some(handle) = current.as_mut() {
+            authenticate(handle, &first, verbose).await?;
+        }
+
+        // Every remaining hop, then the target, rides the previous connection.
+        jumps.remove(0);
+        for target in jumps.iter().chain(std::iter::once(options)) {
+            let channel = current
+                .as_ref()
+                .expect("current connection")
+                .channel_open_direct_tcpip(
+                    target.host.clone(),
+                    u32::from(target.port),
+                    "127.0.0.1",
+                    0,
+                )
+                .await
+                .with_context(|| format!("open a channel to {}", target_of(target)))?;
+
+            let previous = current.take().expect("current connection");
+            let mut next = client::connect_stream(
+                Arc::clone(&client_config),
+                channel.into_stream(),
+                handler_for(target),
+            )
+            .await
+            .with_context(|| format!("handshake with {}", target_of(target)))?;
+            authenticate(&mut next, target, verbose).await?;
+            if verbose {
+                eprintln!("tssh: connected {}", target_of(target));
+            }
+            handles.push(previous);
+            current = Some(next);
+        }
+
+        let handle = current.expect("current connection");
+
         let channel = handle
             .channel_open_session()
             .await
             .context("open session")?;
-        Ok(Self { handle, channel })
+        Ok(Self {
+            handle,
+            channel,
+            _jumps: handles,
+        })
     }
+}
+
+fn target_of(options: &ConnectOptions) -> String {
+    format!("{}:{}", options.host, options.port)
+}
+
+fn handler_for(target: &ConnectOptions) -> ClientHandler {
+    ClientHandler {
+        host: target.host.clone(),
+        port: target.port,
+        policy: target.host_key_policy,
+    }
+}
+
+/// First hop: `ProxyCommand` when configured, otherwise a plain TCP connect.
+async fn connect_first(
+    config: &Arc<client::Config>,
+    target: &ConnectOptions,
+    verbose: bool,
+) -> Result<Handle<ClientHandler>> {
+    if let Some(command) = &target.proxy_command {
+        if verbose {
+            eprintln!("tssh: ProxyCommand {command}");
+        }
+        let stream =
+            crate::proxy::ProxyStream::spawn(command, &target.host, target.port, &target.user)
+                .await?;
+        return client::connect_stream(Arc::clone(config), stream, handler_for(target))
+            .await
+            .with_context(|| format!("handshake through ProxyCommand with {}", target_of(target)));
+    }
+
+    client::connect(
+        Arc::clone(config),
+        (target.host.as_str(), target.port),
+        handler_for(target),
+    )
+    .await
+    .with_context(|| format!("connect to {}", target_of(target)))
+}
+
+/// Expands `ProxyJump` (`user@host:port,user@host:port` or the config's
+/// `ProxyJump`) into resolved targets, nearest first.
+fn jump_targets(
+    options: &ConnectOptions,
+    config_file: &crate::config::SshConfigFile,
+) -> Result<Vec<ConnectOptions>> {
+    let Some(jump) = options.proxy_jump.as_deref() else {
+        return Ok(Vec::new());
+    };
+    if jump.trim().eq_ignore_ascii_case("none") || jump.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut targets = Vec::new();
+    for hop in jump.split(',') {
+        let hop = hop.trim();
+        if hop.is_empty() {
+            continue;
+        }
+        let resolved = config_file
+            .resolve(hop, &crate::args::Args::default())
+            .with_context(|| format!("resolve jump host [{hop}]"))?;
+        targets.push(ConnectOptions::from_resolved(
+            &resolved,
+            options.host_key_policy,
+        ));
+    }
+    Ok(targets)
 }
 
 /// Key files, then the ssh agent, then a password prompt — the order `ssh` uses

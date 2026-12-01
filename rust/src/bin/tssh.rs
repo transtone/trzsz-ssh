@@ -74,7 +74,7 @@ fn run(args: Args) -> anyhow::Result<i32> {
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let connection = SshConnection::open(&options, args.debug).await?;
+        let connection = SshConnection::open(&options, &config, args.debug).await?;
         session::run(connection, command, args.force_tty, args.disable_tty).await
     })
 }

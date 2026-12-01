@@ -11,7 +11,7 @@
 | 版本 | `version.go` (100) | ✅ | `src/version.rs` |
 | ssh_config | `config.go` (982)、`effective_config.go` (155) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i` 优先级；**缺 `Include`、`Match`、`CanonicalizeHostname`、`HostKeyAlias` 等** | `src/config.rs` |
 | tssh 自有配置 | `config.go`、`tokens.go` (274)、`env.go` (170) | ⬜ `~/.tssh.conf`（别名、分组、主题、ExOption：`DefaultUploadPath`/`EnableZmodem`/`EnableDragFile`/`EnableOSC52`…）、密钥加密（`--enc-secret`） | — |
-| 连接 / 登录 | `ssh.go` (501)、`login.go` (980)、`main.go` (617)、`comm.go` (712) | 🟡 TCP 连接、exec / shell、pty、resize、退出码；**缺 `ProxyJump`/`ProxyCommand` 实际建链、`--reconnect`、`-f` 后台、`-N`/`-n`、`-s` 子系统** | `src/ssh.rs`、`src/session.rs` |
+| 连接 / 登录 | `ssh.go` (501)、`login.go` (980)、`main.go` (617)、`comm.go` (712) | 🟡 TCP 连接、exec / shell、pty、resize、退出码、**`ProxyJump` 链与 `ProxyCommand`**；**缺 `--reconnect`、`-f` 后台、`-N`/`-n`、`-s` 子系统** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs` |
 | 认证 | `auth_method.go` (529)、`keys.go` (586)、`agent*.go` (252)、`krb5*.go` (394)、`otp.go` (76)、`algos.go` (176) | 🟡 `-i` / `~/.ssh/id_*` / agent(unix) / 密码；**缺 keyboard-interactive（2FA）、OTP、证书认证、Kerberos（GSSAPI）、Windows Pageant、密钥选择与 passphrase 缓存、`-A/-a` agent 转发** | `src/ssh.rs` |
 | 主机密钥 | `known_hosts.go` (426) | 🟡 校验 + `accept-new` 记录 + 变更拒绝；**缺 `--remove-host-key`、`UpdateHostKeys`、hashed known_hosts、`HostKeyAlias`** | `src/ssh.rs` |
 | 终端控制 | `term_unix.go` (818)、`term_windows.go` (406)、`console.go` (254)、`ctrl_unix.go` (467)、`ctrl_windows.go` (72)、`stdio.go` (264) | 🟡 raw mode、窗口尺寸/变更；**缺信号转发（SIGWINCH/SIGINT 语义）、Windows 控制台细节、stdio 模式** | `src/session.rs` |
@@ -33,9 +33,8 @@
 
 ## 建议顺序
 
-1. **ProxyJump / ProxyCommand**（配置已解析，缺建链）—— 跳板是日常刚需。
-2. **trzsz 集成**（复用已完成的 `trzsz` crate）—— 这是 tssh 存在的理由之一。
-3. **主机选择 TUI**（`ratatui`）—— 交互体验主体。
-4. 端口转发（`-L/-R/-D/-W`）。
-5. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
-6. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。
+1. **trzsz 集成**（复用已完成的 `trzsz` crate）—— 这是 tssh 存在的理由之一。
+2. **主机选择 TUI**（`ratatui`）—— 交互体验主体。
+3. 端口转发（`-L/-R/-D/-W`）。
+4. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
+5. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。

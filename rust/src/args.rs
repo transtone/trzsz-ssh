@@ -6,7 +6,7 @@
 use clap::{ArgAction, Parser};
 
 /// `tssh [options] destination [command [arguments...]]`
-#[derive(Debug, Clone, Parser)]
+#[derive(Debug, Clone, Default, Parser)]
 #[command(
     name = "tssh",
     about = "an SSH client with trzsz ( trz / tsz ) support",
