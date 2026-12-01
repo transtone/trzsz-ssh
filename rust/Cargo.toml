@@ -4,7 +4,7 @@ version = "0.1.28"
 edition = "2024"
 license = "MIT"
 description = "tssh — an SSH client with trzsz file transfer support"
-repository = "https://github.com/trzsz/trzsz-ssh"
+repository = "https://github.com/transtone/trzsz-ssh"
 
 [[bin]]
 name = "tssh"
