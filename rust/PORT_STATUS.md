@@ -12,14 +12,14 @@
 | ssh_config | `config.go` (982)、`effective_config.go` (155) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i` 优先级；**缺 `Include`、`Match`、`CanonicalizeHostname`、`HostKeyAlias` 等** | `src/config.rs` |
 | tssh 自有配置 | `config.go`、`tokens.go` (274)、`env.go` (170) | ⬜ `~/.tssh.conf`（别名、分组、主题、ExOption：`DefaultUploadPath`/`EnableZmodem`/`EnableDragFile`/`EnableOSC52`…）、密钥加密（`--enc-secret`） | — |
 | 连接 / 登录 | `ssh.go` (501)、`login.go` (980)、`main.go` (617)、`comm.go` (712) | 🟡 TCP 连接、exec / shell、pty、resize、退出码、**`ProxyJump` 链与 `ProxyCommand`**；**缺 `--reconnect`、`-f` 后台、`-N`/`-n`、`-s` 子系统** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs` |
-| 认证 | `auth_method.go` (529)、`keys.go` (586)、`agent*.go` (252)、`krb5*.go` (394)、`otp.go` (76)、`algos.go` (176) | 🟡 `-i` / `~/.ssh/id_*` / agent(unix) / 密码；**缺 keyboard-interactive（2FA）、OTP、证书认证、Kerberos（GSSAPI）、Windows Pageant、密钥选择与 passphrase 缓存、`-A/-a` agent 转发** | `src/ssh.rs` |
+| 认证 | `auth_method.go` (529)、`keys.go` (586)、`agent*.go` (252)、`krb5*.go` (394)、`otp.go` (76)、`algos.go` (176) | 🟡 `-i` / `~/.ssh/id_*`（含 `%d/%h/%p/%r/%u` 与多条目）/ agent（Unix 走 `SSH_AUTH_SOCK`，Windows 走 `\\.\pipe\openssh-ssh-agent`）/ 密码；只在 key 真被加密时才问 passphrase，只在服务器还提供 password 时才问密码；**缺 keyboard-interactive（2FA）、OTP、证书认证、Kerberos（GSSAPI）、Windows Pageant、passphrase 缓存、`-A/-a` agent 转发** | `src/ssh.rs` |
 | 主机密钥 | `known_hosts.go` (426) | 🟡 校验 + `accept-new` 记录 + 变更拒绝；**缺 `--remove-host-key`、`UpdateHostKeys`、hashed known_hosts、`HostKeyAlias`** | `src/ssh.rs` |
 | 终端控制 | `term_unix.go` (818)、`term_windows.go` (406)、`console.go` (254)、`ctrl_unix.go` (467)、`ctrl_windows.go` (72)、`stdio.go` (264) | 🟡 raw mode、窗口尺寸/变更；**缺信号转发（SIGWINCH/SIGINT 语义）、Windows 控制台细节、stdio 模式** | `src/session.rs` |
-| 主机选择 TUI | `prompt.go` (703)、`internal/table` (838)、`theme.go` (309)、`lang.go` (123) | 🟡 `ratatui` 最小版：输入过滤、↑/↓、Enter 连接、Esc 退出（`src/picker.rs`）；缺历史、分组、主题 | `src/picker.rs` |
+| 主机选择 TUI | `prompt.go` (703)、`internal/table` (838)、`theme.go` (309)、`lang.go` (123) | 🟡 内联列表（不占全屏，画在当前行下方）：输入过滤、`j/k`+`↑/↓`+`Ctrl-N/P`、`PgUp/PgDn`、`Home/End`、`Ctrl-U`、Enter 连接、Esc 退出；**缺历史、分组、主题、增删主机、`--prev-session`** | `src/picker.rs` |
 | 终端复用集成 | `tmgr.go` (84)、`tmgr_tmux.go` (214)、`tmgr_iterm2.go` (171)、`tmgr_wt.go` (180)、`tmuxcc.go` (251)、`notif.go` (520) | ⬜ tmux/iTerm2/Windows Terminal 标题与标签、`tmux -CC`、桌面通知 | — |
 | 端口转发 | `forward.go` (488)、`forward_tcp.go` (383)、`forward_udp.go` (583)、`forward_x11.go` (296)、`xauth.go` (192) | ⬜ `-L/-R/-D/-W/-X/-Y/-g`、X11、socks5 | — |
 | UDP 加速 | `udp.go` (683)、`mux_proxy.go` (1126)、`mux_proto.go` (389)、`mux_master.go` (323)、`mux_ctrl.go` (157)、`attach.go` (441)、`waypipe.go` (248)、`dns.go` (709) | ⬜ tsshd/QUIC/KCP/smux、`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
-| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | 🟡 pty 会话已接入 `trzsz` crate 的 `TrzszFilter`（ssh 通道 ↔ 阻塞 filter 的桥接；`--upload-file`、`--download-path`、`--zmodem/--dragfile/--tracelog/--osc52` 已接通）；**缺 `--relay/--client`、拖拽按键钩子** | `src/session.rs`、`src/bridge.rs` |
+| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | 🟡 `TrzszFilter` 接入 pty 会话（`src/bridge.rs` 桥接）、`--upload-file`/`--download-path`/`--zmodem`/`--dragfile`/`--tracelog`/`--osc52` 已通；传输后不再卡死（trzsz 1.2.7），过滤器异常退出时降级为直通；**缺 `--relay/--client`（跨机中转）、拖拽按键钩子的显式接线** | `src/session.rs`、`src/bridge.rs` |
 | 工具命令 | `tools.go` (560)、`tools_install.go` (671)、`tools_new_host.go` (230)、`tools_enc_secret.go` (57)、`tools_list_hosts.go` (54) | 🟡 只有基础 `--list-hosts` | `src/bin/tssh.rs` |
 | 自动化 | `expect.go` (624) | ⬜ `--expect` 交互脚本 | — |
 | 平台工具 | `util_unix.go` (107)、`util_windows.go` (159)、`util_darwin.go` (160)、`internal/ssh/bcrypt_pbkdf.go` (94) | 🟡 `expand_home`、`current_user`；其余未开始 | `src/config.rs` |
@@ -39,3 +39,4 @@
 4. 端口转发（`-L/-R/-D/-W`）。
 5. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
 6. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。
+
