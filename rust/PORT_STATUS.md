@@ -19,7 +19,7 @@
 | 终端复用集成 | `tmgr.go` (84)、`tmgr_tmux.go` (214)、`tmgr_iterm2.go` (171)、`tmgr_wt.go` (180)、`tmuxcc.go` (251)、`notif.go` (520) | ⬜ tmux/iTerm2/Windows Terminal 标题与标签、`tmux -CC`、桌面通知 | — |
 | 端口转发 | `forward.go` (488)、`forward_tcp.go` (383)、`forward_udp.go` (583)、`forward_x11.go` (296)、`xauth.go` (192) | ⬜ `-L/-R/-D/-W/-X/-Y/-g`、X11、socks5 | — |
 | UDP 加速 | `udp.go` (683)、`mux_proxy.go` (1126)、`mux_proto.go` (389)、`mux_master.go` (323)、`mux_ctrl.go` (157)、`attach.go` (441)、`waypipe.go` (248)、`dns.go` (709) | ⬜ tsshd/QUIC/KCP/smux、`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
-| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | ⬜ 复用 `trzsz` crate 的 `TrzszFilter`：传输、拖拽、`--zmodem`、`--tracelog`、`--relay/--client`、`--upload-file`/`--download-path` | — |
+| trzsz 集成 | `trzsz.go` (190)、`tools_upload.go` (112) | 🟡 pty 会话已接入 `trzsz` crate 的 `TrzszFilter`（ssh 通道 ↔ 阻塞 filter 的桥接；`--upload-file`、`--download-path`、`--zmodem/--dragfile/--tracelog/--osc52` 已接通）；**缺 `--relay/--client`、拖拽按键钩子** | `src/session.rs`、`src/bridge.rs` |
 | 工具命令 | `tools.go` (560)、`tools_install.go` (671)、`tools_new_host.go` (230)、`tools_enc_secret.go` (57)、`tools_list_hosts.go` (54) | 🟡 只有基础 `--list-hosts` | `src/bin/tssh.rs` |
 | 自动化 | `expect.go` (624) | ⬜ `--expect` 交互脚本 | — |
 | 平台工具 | `util_unix.go` (107)、`util_windows.go` (159)、`util_darwin.go` (160)、`internal/ssh/bcrypt_pbkdf.go` (94) | 🟡 `expand_home`、`current_user`；其余未开始 | `src/config.rs` |
@@ -33,8 +33,9 @@
 
 ## 建议顺序
 
-1. **trzsz 集成**（复用已完成的 `trzsz` crate）—— 这是 tssh 存在的理由之一。
-2. **主机选择 TUI**（`ratatui`）—— 交互体验主体。
-3. 端口转发（`-L/-R/-D/-W`）。
-4. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
-5. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。
+1. ✅ ProxyJump 跳板链 / ProxyCommand
+2. ✅ trzsz 集成（filter 接入、`--upload-file`/`--download-path`）
+3. **主机选择 TUI**（`ratatui`）—— 交互体验主体。
+4. 端口转发（`-L/-R/-D/-W`）。
+5. `~/.tssh.conf` 与 ExOption、`--expect`、tools。
+6. UDP 加速（工作量最大，占 Go 侧 ~4,100 行）。

@@ -81,11 +81,13 @@ fn run(args: Args) -> anyhow::Result<i32> {
             SessionOptions {
                 force_tty: args.force_tty,
                 disable_tty: args.disable_tty,
-                trzsz: true,
+                upload_files: args.upload_file.clone(),
+                download_path: args.download_path.clone(),
                 zmodem: args.zmodem,
                 drag_file: args.drag_file,
                 osc52: true,
                 trace_log: args.trace_log,
+                ..SessionOptions::new()
             },
         )
         .await

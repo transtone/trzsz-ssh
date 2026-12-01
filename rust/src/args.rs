@@ -287,7 +287,6 @@ impl Args {
         check(self.control_path.is_some(), "-S");
         check(self.control_cmd.is_some(), "-O");
         check(self.reconnect, "--reconnect");
-        check(self.drag_file, "--dragfile");
         check(self.trace_log, "--tracelog");
         check(self.relay, "--relay");
         check(self.client, "--client");
@@ -309,8 +308,6 @@ impl Args {
         check(self.trzsz_bin_path.is_some(), "--trzsz-bin-path");
         check(self.tsshd_version.is_some(), "--tsshd-version");
         check(self.tsshd_bin_path.is_some(), "--tsshd-bin-path");
-        check(!self.upload_file.is_empty(), "--upload-file");
-        check(self.download_path.is_some(), "--download-path");
         flags
     }
 }

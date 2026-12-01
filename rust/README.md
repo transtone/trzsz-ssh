@@ -12,7 +12,7 @@ Rust implementation grows until it replaces them.
 | `~/.ssh/config` resolution (`Host`, wildcards, `-F`, `-o`, `-p`, `-l`, `-i`, `ProxyJump`, `ProxyCommand`) | done |
 | `-v` / `-V` / `--list-hosts` | done |
 | SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
-| trzsz: pty sessions run through a TrzszFilter (the 	rzsz crate), flags --zmodem / --dragfile / --tracelog / --osc52 forwarded | wired (needs a host running 	rz/	sz to exercise a transfer) |
+| trzsz: pty sessions run through a `TrzszFilter` (the `trzsz` crate); `--upload-file`, `--download-path`, `--zmodem / --dragfile / --tracelog / --osc52` wired | wired (needs a host running `trz` / `tsz` to exercise a transfer) |
 | agent forwarding, one-shot upload/download, port forwards, UDP mode, tools, TUI host picker | later |
 
 `tssh <destination>` connects and runs a shell (or the given command), with

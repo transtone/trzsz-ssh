@@ -13,7 +13,7 @@ use crate::bridge::{ChannelReader, ChannelWriter};
 use crate::ssh::SshConnection;
 
 /// Session knobs coming from the CLI.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Default)]
 pub struct SessionOptions {
     pub force_tty: bool,
     pub disable_tty: bool,
@@ -22,18 +22,18 @@ pub struct SessionOptions {
     pub drag_file: bool,
     pub osc52: bool,
     pub trace_log: bool,
+    /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
+    pub upload_files: Vec<String>,
+    /// `--download-path`: where received files go.
+    pub download_path: Option<String>,
 }
 
-impl Default for SessionOptions {
-    fn default() -> Self {
+impl SessionOptions {
+    /// The defaults `tssh` uses: trzsz on for pty sessions.
+    pub fn new() -> Self {
         Self {
-            force_tty: false,
-            disable_tty: false,
             trzsz: true,
-            zmodem: false,
-            drag_file: false,
-            osc52: false,
-            trace_log: false,
+            ..Self::default()
         }
     }
 }
@@ -47,6 +47,12 @@ pub async fn run(
 ) -> Result<i32> {
     let stdin_is_tty = std::io::stdin().is_terminal();
     let want_pty = !options.disable_tty && (options.force_tty || stdin_is_tty || command.is_none());
+
+    // A queued upload only makes sense inside a pty session: the filter needs
+    // the terminal to hand the file list to the remote `trz`.
+    if !options.upload_files.is_empty() && !want_pty {
+        anyhow::bail!("--upload-file needs a pty session (drop -T, or add -t)");
+    }
 
     let (cols, rows) = terminal_size();
     if want_pty {
@@ -97,7 +103,7 @@ pub async fn run(
     // with trzsz: the filter owns stdin, and every request it makes travels to
     // the server through `requests`.
     let mut filter = if want_pty && options.trzsz {
-        Some(FilterPump::spawn(cols, options)?)
+        Some(FilterPump::spawn(cols, &options)?)
     } else {
         None
     };
@@ -189,7 +195,7 @@ struct FilterPump {
 }
 
 impl FilterPump {
-    fn spawn(cols: u32, options: SessionOptions) -> Result<Self> {
+    fn spawn(cols: u32, options: &SessionOptions) -> Result<Self> {
         let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -206,6 +212,26 @@ impl FilterPump {
                 terminal_columns: cols as u16,
             },
         );
+
+        // `--download-path` decides where received files land.
+        if let Some(path) = &options.download_path {
+            filter.set_default_download_path(path.clone());
+        }
+        // `--upload-file` arms the next upload trigger (`tssh -U`); Go reports a
+        // failure if the upload never starts, so surface it on stderr.
+        if !options.upload_files.is_empty() {
+            match filter.one_time_upload(options.upload_files.clone()) {
+                Ok(result) => {
+                    std::thread::spawn(move || {
+                        if let Ok(Err(err)) = result.recv() {
+                            eprintln!("tssh: upload failed: {err}");
+                        }
+                    });
+                }
+                Err(err) => eprintln!("tssh: cannot queue the upload: {err}"),
+            }
+        }
+
         let thread = std::thread::spawn(move || {
             let _ = filter.run();
         });
