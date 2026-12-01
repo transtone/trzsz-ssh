@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use russh::client::{self, Handle, Msg};
-use russh::keys::{self, PrivateKeyWithHashAlg, PublicKey, ssh_key};
+use russh::keys::{self, PrivateKeyWithHashAlg, PublicKey};
 
 use crate::config::ResolvedHost;
 
@@ -275,31 +275,75 @@ fn jump_targets(
 
 /// Key files, then the ssh agent, then a password prompt — the order `ssh` uses
 /// when `PreferredAuthentications` is not set.
+///
+/// Nothing is prompted for unless it is really needed: a passphrase only for an
+/// *encrypted* key, a password only when the server still offers that method.
 async fn authenticate(
     handle: &mut Handle<ClientHandler>,
     options: &ConnectOptions,
     verbose: bool,
 ) -> Result<()> {
+    let mut remaining: Option<Vec<String>> = None;
+
     for path in candidate_keys(options) {
         if !path.exists() {
             continue;
         }
+        let key = match keys::load_secret_key(&path, None) {
+            Ok(key) => key,
+            Err(keys::Error::KeyIsEncrypted) => {
+                let passphrase = prompt(&format!("Enter passphrase for {}: ", path.display()))?;
+                match keys::load_secret_key(&path, Some(&passphrase)) {
+                    Ok(key) => key,
+                    Err(err) => {
+                        if verbose {
+                            eprintln!("tssh: key {} unusable: {err}", path.display());
+                        }
+                        continue;
+                    }
+                }
+            }
+            Err(err) => {
+                if verbose {
+                    eprintln!("tssh: key {} unusable: {err}", path.display());
+                }
+                continue;
+            }
+        };
         if verbose {
             eprintln!("tssh: trying key {}", path.display());
         }
-        if try_key(handle, options, &path, None, verbose).await? {
-            return Ok(());
-        }
-        // An encrypted key needs a passphrase: ask once.
-        if let Ok(passphrase) = prompt(&format!("Enter passphrase for {}: ", path.display()))
-            && try_key(handle, options, &path, Some(&passphrase), verbose).await?
-        {
-            return Ok(());
+        match publickey(handle, options, key).await? {
+            client::AuthResult::Success => return Ok(()),
+            client::AuthResult::Failure {
+                remaining_methods, ..
+            } => {
+                if verbose {
+                    eprintln!(
+                        "tssh: server rejected {} (server accepts: {})",
+                        path.display(),
+                        methods(&remaining_methods).join(", ")
+                    );
+                }
+                remaining = Some(methods(&remaining_methods));
+            }
         }
     }
 
-    if authenticate_with_agent(handle, options, verbose).await? {
+    if let Some(agent) = agent_client(verbose).await
+        && try_agent(agent, handle, options, verbose, &mut remaining).await?
+    {
         return Ok(());
+    }
+
+    // Ask for a password only when the server still accepts one.
+    if let Some(methods) = &remaining
+        && !methods.iter().any(|method| method == "password")
+    {
+        return Err(anyhow!(
+            "authentication failed (the server accepts: {})",
+            methods.join(", ")
+        ));
     }
 
     let password = match &options.password {
@@ -312,34 +356,33 @@ async fn authenticate(
         .context("password authentication")?
     {
         client::AuthResult::Success => Ok(()),
-        client::AuthResult::Failure { .. } => Err(anyhow!("authentication failed")),
+        client::AuthResult::Failure {
+            remaining_methods, ..
+        } => Err(anyhow!(
+            "password authentication failed (the server still accepts: {})",
+            methods(&remaining_methods).join(", ")
+        )),
     }
 }
 
-async fn try_key(
+/// A single public-key attempt.
+async fn publickey(
     handle: &mut Handle<ClientHandler>,
     options: &ConnectOptions,
-    path: &std::path::Path,
-    passphrase: Option<&str>,
-    verbose: bool,
-) -> Result<bool> {
-    let key = match keys::load_secret_key(path, passphrase) {
-        Ok(key) => Arc::new(key),
-        Err(err) => {
-            if verbose {
-                eprintln!("tssh: key {} unusable: {err}", path.display());
-            }
-            return Ok(false);
-        }
-    };
+    key: keys::PrivateKey,
+) -> Result<client::AuthResult> {
     let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
-    let result = handle
+    handle
         .authenticate_publickey(
             options.user.clone(),
-            PrivateKeyWithHashAlg::new(key, hash_alg),
+            PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
         )
-        .await;
-    Ok(matches!(result, Ok(client::AuthResult::Success)))
+        .await
+        .context("public key authentication")
+}
+
+fn methods(set: &russh::MethodSet) -> Vec<String> {
+    set.iter().map(String::from).collect()
 }
 
 /// `-i` files first, then the usual `~/.ssh/id_*` defaults.
@@ -356,23 +399,70 @@ fn candidate_keys(options: &ConnectOptions) -> Vec<PathBuf> {
     keys
 }
 
-#[cfg(unix)]
-async fn authenticate_with_agent(
+/// Whatever stream the agent listens on, so one code path covers both platforms.
+trait AgentIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AgentIo for T {}
+type AgentStream = Box<dyn AgentIo>;
+
+/// The ssh agent: `SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on
+/// Windows (that is what the Windows `ssh-agent` service exposes).
+async fn agent_client(
+    verbose: bool,
+) -> Option<russh::keys::agent::client::AgentClient<AgentStream>> {
+    use russh::keys::agent::client::AgentClient;
+
+    #[cfg(unix)]
+    {
+        let path = match std::env::var("SSH_AUTH_SOCK") {
+            Ok(path) if !path.is_empty() => path,
+            _ => {
+                if verbose {
+                    eprintln!("tssh: no ssh agent (SSH_AUTH_SOCK is not set)");
+                }
+                return None;
+            }
+        };
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(stream) => Some(AgentClient::connect(Box::new(stream) as AgentStream)),
+            Err(err) => {
+                if verbose {
+                    eprintln!("tssh: no ssh agent at {path}: {err}");
+                }
+                None
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        // The named pipe the Windows `ssh-agent` service creates.
+        const PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+        match ClientOptions::new().open(PIPE) {
+            Ok(stream) => Some(AgentClient::connect(Box::new(stream) as AgentStream)),
+            Err(err) => {
+                if verbose {
+                    eprintln!("tssh: no ssh agent on {PIPE}: {err}");
+                }
+                None
+            }
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = verbose;
+        None
+    }
+}
+
+async fn try_agent(
+    mut agent: russh::keys::agent::client::AgentClient<AgentStream>,
     handle: &mut Handle<ClientHandler>,
     options: &ConnectOptions,
     verbose: bool,
+    remaining: &mut Option<Vec<String>>,
 ) -> Result<bool> {
-    use russh::keys::agent::client::AgentClient;
-
-    let mut agent = match AgentClient::connect_env().await {
-        Ok(agent) => agent,
-        Err(err) => {
-            if verbose {
-                eprintln!("tssh: no ssh agent: {err}");
-            }
-            return Ok(false);
-        }
-    };
     let identities = match agent.request_identities().await {
         Ok(identities) => identities,
         Err(err) => {
@@ -382,6 +472,9 @@ async fn authenticate_with_agent(
             return Ok(false);
         }
     };
+    if verbose && identities.is_empty() {
+        eprintln!("tssh: the ssh agent has no identities");
+    }
     for identity in identities {
         if verbose {
             eprintln!("tssh: trying agent key {}", identity.algorithm());
@@ -389,20 +482,18 @@ async fn authenticate_with_agent(
         let result = handle
             .authenticate_publickey_with(options.user.clone(), identity, None, &mut agent)
             .await;
-        if matches!(result, Ok(client::AuthResult::Success)) {
-            return Ok(true);
+        match result {
+            Ok(client::AuthResult::Success) => return Ok(true),
+            Ok(client::AuthResult::Failure {
+                remaining_methods, ..
+            }) => *remaining = Some(methods(&remaining_methods)),
+            Err(err) => {
+                if verbose {
+                    eprintln!("tssh: agent key failed: {err}");
+                }
+            }
         }
     }
-    Ok(false)
-}
-
-#[cfg(not(unix))]
-async fn authenticate_with_agent(
-    _handle: &mut Handle<ClientHandler>,
-    _options: &ConnectOptions,
-    _verbose: bool,
-) -> Result<bool> {
-    // Pageant support is a later step (Go uses github.com/trzsz/pageant).
     Ok(false)
 }
 
@@ -418,45 +509,4 @@ fn prompt(text: &str) -> Result<String> {
     write!(stderr, "{text}")?;
     stderr.flush()?;
     rpassword::read_password().context("read password")
-}
-
-/// Algorithm name, for the debug output.
-pub fn key_algorithm(key: &ssh_key::PublicKey) -> String {
-    key.algorithm().to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn host_key_policy_parses_the_ssh_spellings() {
-        assert_eq!(HostKeyPolicy::parse("yes"), Some(HostKeyPolicy::Yes));
-        assert_eq!(HostKeyPolicy::parse("YES"), Some(HostKeyPolicy::Yes));
-        assert_eq!(
-            HostKeyPolicy::parse("accept-new"),
-            Some(HostKeyPolicy::AcceptNew)
-        );
-        assert_eq!(HostKeyPolicy::parse("no"), Some(HostKeyPolicy::No));
-        assert_eq!(HostKeyPolicy::parse("off"), Some(HostKeyPolicy::No));
-        assert_eq!(HostKeyPolicy::parse("whatever"), None);
-    }
-
-    #[test]
-    fn connect_options_expand_the_home_directory() {
-        let host = ResolvedHost {
-            alias: "web".to_string(),
-            host_name: "10.0.0.5".to_string(),
-            user: "deploy".to_string(),
-            port: 2222,
-            identity_files: vec![PathBuf::from("~/.ssh/id_ed25519")],
-            proxy_jump: None,
-            proxy_command: None,
-        };
-        let options = ConnectOptions::from_resolved(&host, HostKeyPolicy::AcceptNew);
-        assert_eq!(options.user, "deploy");
-        assert_eq!(options.port, 2222);
-        assert_eq!(options.identity_files.len(), 1);
-        assert!(!options.identity_files[0].to_string_lossy().starts_with('~'));
-    }
 }

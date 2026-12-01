@@ -136,7 +136,20 @@ impl SshConfigFile {
             .ok_or_else(|| anyhow!("cannot determine the login user"))?;
         let port = overrides.port.or(parsed.port).or(params.port).unwrap_or(22);
         let identity_files = if overrides.identity_files.is_empty() {
-            params.identity_file.clone().unwrap_or_default()
+            params
+                .identity_file
+                .clone()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|path| {
+                    expand_home(Path::new(&expand_tokens(
+                        &path.to_string_lossy(),
+                        &host_name,
+                        port,
+                        &user,
+                    )))
+                })
+                .collect()
         } else {
             overrides.identity_files.clone()
         };
@@ -232,4 +245,32 @@ pub fn expand_home(path: &Path) -> PathBuf {
         return home.join(rest);
     }
     path.to_path_buf()
+}
+
+/// Expands the `ssh_config` tokens (`%d`, `%h`, `%p`, `%r`, `%u`, `%%`) that may
+/// appear in an `IdentityFile` path.
+fn expand_tokens(path: &str, host: &str, port: u16, user: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut chars = path.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('d') => out.push_str(&dirs::home_dir().unwrap_or_default().to_string_lossy()),
+            Some('h') => out.push_str(host),
+            Some('p') => out.push_str(&port.to_string()),
+            Some('r') => out.push_str(user),
+            Some('u') => out.push_str(&current_user().unwrap_or_default()),
+            // Unknown tokens pass through, like ssh does.
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
 }
