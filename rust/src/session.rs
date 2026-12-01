@@ -97,13 +97,19 @@ pub async fn run(
     }
 
     let mut channel = connection.channel;
+    let handle = connection.handle;
     let mut exit_status: Option<u32> = None;
     let mut stdout = std::io::stdout();
+
+    // The filter cannot open ssh channels itself; it asks the session loop for a
+    // tunnel to a port on the server (Go `SetTunnelConnector`).
+    let (tunnel_tx, mut tunnel_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::bridge::TunnelRequest>();
 
     // with trzsz: the filter owns stdin, and every request it makes travels to
     // the server through `requests`.
     let mut filter = if want_pty && options.trzsz {
-        Some(FilterPump::spawn(cols, &options)?)
+        Some(FilterPump::spawn(cols, &options, tunnel_tx)?)
     } else {
         None
     };
@@ -164,6 +170,13 @@ pub async fn run(
             Some(size) = resize_rx.recv() => {
                 let _ = channel.window_change(size.0, size.1, 0, 0).await;
             }
+            Some((port, reply)) = tunnel_rx.recv() => {
+                let bridge = open_tunnel(&handle, port).await;
+                if bridge.is_none() {
+                    eprintln!("tssh: cannot open the tunnel port {port} on the server");
+                }
+                let _ = reply.send(bridge);
+            }
         }
     }
 
@@ -182,6 +195,104 @@ fn terminal_size() -> (u32, u32) {
     crossterm::terminal::size()
         .map(|(cols, rows)| (u32::from(cols), u32::from(rows)))
         .unwrap_or((80, 24))
+}
+
+/// Opens the `direct-tcpip` channel the tunnel runs on.
+async fn open_tunnel(
+    handle: &russh::client::Handle<crate::ssh::ClientHandler>,
+    port: u16,
+) -> Option<crate::bridge::Bridge> {
+    use russh::ChannelMsg;
+
+    let mut channel = handle
+        .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 0)
+        .await
+        .ok()?;
+    let (in_tx, in_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                message = channel.wait() => match message {
+                    Some(ChannelMsg::Data { data })
+                    | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        if std::env::var("TRZSZ_DEBUG").is_ok() {
+                            eprintln!("tssh: tunnel <- {} bytes", data.len());
+                        }
+                        if in_tx.send(data.to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    _ => {}
+                },
+                Some(chunk) = out_rx.recv() => {
+                    if std::env::var("TRZSZ_DEBUG").is_ok() {
+                        eprintln!("tssh: tunnel -> {} bytes", chunk.len());
+                    }
+                    if channel.data(&chunk[..]).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = channel.eof().await;
+    });
+
+    Some(crate::bridge::Bridge {
+        incoming: in_rx,
+        outgoing: out_tx,
+    })
+}
+
+/// The closure the filter calls when a trigger advertises a tunnel port.
+///
+/// A local listener stands in for the ssh channel: the filter dials it and gets
+/// a plain `TcpStream`, just like Go's `net.Conn` from `sshClient.Dial`.
+fn tunnel_connector(
+    requests: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
+) -> trzsz::relay::TunnelConnector {
+    std::sync::Arc::new(move |port: u16| {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        let local = listener.local_addr().ok()?;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        requests.send((port, reply_tx)).ok()?;
+        let bridge = reply_rx.recv_timeout(Duration::from_secs(15)).ok()??;
+        std::thread::spawn(move || pump_tunnel(listener, bridge));
+        std::net::TcpStream::connect(local).ok()
+    })
+}
+
+/// Copies between the local socket and the ssh channel until either ends.
+fn pump_tunnel(listener: std::net::TcpListener, bridge: crate::bridge::Bridge) {
+    let Ok((socket, _)) = listener.accept() else {
+        return;
+    };
+    let Ok(mut socket_reader) = socket.try_clone() else {
+        return;
+    };
+
+    // socket → ssh
+    let outgoing = bridge.outgoing;
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n) = socket_reader.read(&mut buf) {
+            if n == 0 || outgoing.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+
+    // ssh → socket
+    let mut socket_writer = socket;
+    for chunk in bridge.incoming.iter() {
+        if socket_writer.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let _ = socket_writer.shutdown(std::net::Shutdown::Both);
+    let _ = reader.join();
 }
 
 /// Turns keystrokes into channel chunks until stdin ends.
@@ -213,9 +324,18 @@ struct FilterPump {
 }
 
 impl FilterPump {
-    fn spawn(cols: u32, options: &SessionOptions) -> Result<Self> {
+    fn spawn(
+        cols: u32,
+        options: &SessionOptions,
+        tunnels: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
+    ) -> Result<Self> {
         let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+
+        // The ssh channel is byte-transparent, so none of the Windows console
+        // quirks (`!\n` line endings, VT100 line reader) apply — Go tssh calls
+        // `SetAffectedByWindows(false)` for exactly this reason.
+        trzsz::proto::set_affected_by_windows(false);
 
         let mut filter = TrzszFilter::new(
             Box::new(std::io::stdin()),
@@ -230,6 +350,11 @@ impl FilterPump {
                 terminal_columns: cols as u16,
             },
         );
+
+        // Without a connector the tunnel cannot be dialled, and inside zellij
+        // (or tmux with a re-rendering pane) that is the only way a transfer
+        // survives: the protocol then runs over TCP, not through the pane.
+        filter.set_tunnel_connector(tunnel_connector(tunnels));
 
         // `--download-path` decides where received files land.
         if let Some(path) = &options.download_path {
