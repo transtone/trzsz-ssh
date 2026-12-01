@@ -254,6 +254,9 @@ fn tunnel_connector(
     requests: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
 ) -> trzsz::relay::TunnelConnector {
     std::sync::Arc::new(move |port: u16| {
+        // Visible on purpose: without it there is no way to tell "the filter
+        // never saw a trigger" from "the tunnel failed" from the terminal.
+        eprintln!("\r\ntssh: trzsz tunnel to 127.0.0.1:{port}\r");
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let local = listener.local_addr().ok()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
