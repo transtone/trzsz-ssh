@@ -134,6 +134,11 @@ impl Key {
         }
         let key = match key.code {
             KeyCode::Enter => Key::Confirm,
+            // Some console states report the control characters as plain chars;
+            // treat them as the keys they stand for.
+            KeyCode::Char('\r' | '\n') => Key::Confirm,
+            KeyCode::Char('\u{7f}' | '\u{8}') => Key::Backspace,
+            KeyCode::Char('\u{1b}') => Key::Escape,
             KeyCode::Tab => Key::Down,
             KeyCode::BackTab => Key::Up,
             KeyCode::Esc => Key::Escape,
@@ -688,6 +693,11 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
 
     let mut model = PickerModel::new(items);
     enable_raw_mode()?;
+    // The picker reads console *events* (crossterm), not VT bytes, so the VT
+    // input bit must be off. Setting it explicitly also undoes the bit a killed
+    // session may have left behind — otherwise Enter arrives as a character
+    // instead of a key and the list never confirms.
+    crate::console::set_vt_input(false);
     let outcome = event_loop(&mut model, lang);
     disable_raw_mode()?;
 
@@ -943,6 +953,26 @@ mod tests {
         assert_eq!(model.on_key(Key::Escape), None);
         assert!(!model.searching());
         assert_eq!(model.on_key(Key::Escape), Some(Choice::Cancelled));
+    }
+
+    /// The console can report Enter/Backspace as control characters; they still
+    /// have to act like the keys.
+    #[test]
+    fn control_characters_map_to_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            Key::from_event(key(KeyCode::Char('\r'))),
+            Some(Key::Confirm)
+        );
+        assert_eq!(
+            Key::from_event(key(KeyCode::Char('\u{8}'))),
+            Some(Key::Backspace)
+        );
+        assert_eq!(
+            Key::from_event(key(KeyCode::Char('\u{1b}'))),
+            Some(Key::Escape)
+        );
     }
 
     /// The panel shows Go's fields first, then whatever else the host sets.
