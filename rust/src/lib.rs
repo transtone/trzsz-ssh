@@ -3,6 +3,7 @@
 pub mod args;
 pub mod bridge;
 pub mod config;
+pub mod console;
 pub mod destination;
 pub mod forward;
 pub mod i18n;

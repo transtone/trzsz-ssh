@@ -80,7 +80,7 @@ pub async fn run(
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();
     // `?` returns below must not leave the local terminal in raw mode.
-    let _raw_guard = RawGuard(raw);
+    let _raw_guard = RawGuard::new(raw);
 
     // Pole the terminal size; only meaningful with a pty.
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
@@ -193,11 +193,35 @@ pub async fn run(
 }
 
 /// Hands the local terminal back however the session ends.
-struct RawGuard(bool);
+/// Keeps the local terminal in raw mode for the session, with VT input on so a
+/// keystroke means what the remote expects (`0x7f` for Backspace, real escape
+/// sequences for the arrows).
+struct RawGuard {
+    raw: bool,
+    vt_input: bool,
+}
+
+impl RawGuard {
+    fn new(raw: bool) -> Self {
+        let vt_input = raw && crate::console::set_vt_input(true);
+        if std::env::var("TRZSZ_DEBUG").is_ok() {
+            eprintln!(
+                "[tssh] console: raw={raw} vt_input={vt_input} (without it Backspace is 0x08, \
+                 which a multiplexer reads as Ctrl-h)"
+            );
+        }
+        Self { raw, vt_input }
+    }
+}
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
-        if self.0 {
+        // Order matters: the VT bit belongs to the same console mode that
+        // `disable_raw_mode` restores.
+        if self.vt_input {
+            crate::console::set_vt_input(false);
+        }
+        if self.raw {
             let _ = crossterm::terminal::disable_raw_mode();
         }
     }
