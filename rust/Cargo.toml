@@ -23,6 +23,6 @@ russh-keys = "0.45"
 shlex = "2.0"
 ssh2-config = "0.5"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync", "process"] }
-trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.12" }
+trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.13" }
 unicode-width = "0.2.3"
 windows-sys = { version = "0.101.0", features = ["Win32_Globalization", "Win32_Foundation"] }
