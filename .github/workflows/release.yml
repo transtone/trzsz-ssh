@@ -2,6 +2,11 @@ name: Release tssh (Rust)
 
 # Push a tag (`v0.2.0` or `0.2.0`) and every platform is built and attached to
 # that tag's release.
+#
+# Native runners only: the Linux/macOS builds compile a vendored OpenSSL (see
+# Cargo.toml) because `ssh2-config -> git2 -> libgit2-sys` wants it, and that is
+# slow and fragile under `cross`'s Docker images — ARM Linux users can build
+# from source until a cross job is worth the trouble.
 on:
   push:
     tags:
@@ -37,40 +42,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-latest
-            archive: tar.gz
-            cross: true
-          - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-            cross: true
-          - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            archive: tar.gz
-            cross: true
-          # macOS
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
-          # Windows
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-          - target: aarch64-pc-windows-msvc
+          - target: i686-pc-windows-msvc
             os: windows-latest
             archive: zip
-            # The ARM64 toolchain is not always present on the runner, and a
+            # The 32-bit toolchain is not always installed on the runner, and a
             # failure there must not block the other platforms.
             experimental: true
-          - target: i686-pc-windows-msvc
+          - target: aarch64-pc-windows-msvc
             os: windows-latest
             archive: zip
             experimental: true
@@ -88,18 +78,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Install cross
-        if: matrix.cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
-
-      - name: Build (cross)
-        if: matrix.cross
-        run: cross build --release --locked --target ${{ matrix.target }}
-
-      - name: Build (native)
-        if: ${{ !matrix.cross }}
+      - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Package
@@ -116,41 +95,12 @@ jobs:
           [ -f "$src" ] || { echo "missing $src"; exit 1; }
           cp "$src" "dist/${name}/"
           for doc in LICENSE README.md README.cn.md PORT_STATUS.md; do
-            [ -f "$doc" ] && cp "$doc" "dist/${name}/"
+            if [ -f "$doc" ]; then cp "$doc" "dist/${name}/"; fi
           done
 
-          # Sanity check, but only where the binary can actually run here:
-          # cross-built binaries die with "Exec format error".
-          runnable=false
-          host_arch="$(uname -m)"
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl)
-              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
-            x86_64-pc-windows-msvc|i686-pc-windows-msvc)
-              runnable=true ;;
-            x86_64-apple-darwin)
-              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
-            aarch64-apple-darwin)
-              if [ "$host_arch" = "arm64" ]; then runnable=true; fi ;;
-          esac
-          if [ "$runnable" = true ]; then
-            "dist/${name}/tssh${ext}" -v
-            "dist/${name}/tssh${ext}" -V
-          else
-            echo "skipping -v for ${{ matrix.target }} on ${host_arch}"
-            case "${{ matrix.target }}" in
-              *windows*) echo "cross check skipped for a Windows target" ;;
-              *)
-                # Cross builds still have to be the right machine type (`file`
-                # spells x86_64 as `x86-64`).
-                frontend="$(echo "${{ matrix.target }}" | cut -d- -f1)"
-                pattern="$frontend"
-                if [ "$frontend" = "x86_64" ]; then pattern="x86[-_]64"; fi
-                desc="$(file "dist/${name}/tssh${ext}")"
-                echo "$desc" | grep -Eqi "$pattern" \
-                  || { echo "wrong machine type: $desc"; exit 1; } ;;
-            esac
-          fi
+          # Every target is native here, so the binary has to run.
+          "dist/${name}/tssh${ext}" -v
+          "dist/${name}/tssh${ext}" -V
 
           cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then
