@@ -1,2 +1,6 @@
 $env:TSSH_PICKER_DUMP = '0'
 & 'C:\Users\dev\Documents\code\trzsz-ssh\rust\target\debug\tssh.exe'
+Write-Output '--- searching (icon + query):'
+$env:TSSH_PICKER_DUMP = '0'
+$env:TSSH_PICKER_SEARCH = 'roc'
+& 'C:\Users\dev\Documents\code\trzsz-ssh\rust\target\debug\tssh.exe'

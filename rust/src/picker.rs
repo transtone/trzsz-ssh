@@ -251,7 +251,12 @@ impl PickerModel {
             // In search mode only the control keys act, everything else types.
             return match key {
                 Key::ToggleSearch | Key::Confirm | Key::Escape => {
+                    // Nothing shows the query once search is off, so leaving it
+                    // also drops the filter — otherwise the list would look
+                    // filtered for no visible reason.
                     self.searching = false;
+                    self.query.clear();
+                    self.refilter();
                     None
                 }
                 Key::Quit => Some(Choice::Cancelled),
@@ -350,6 +355,8 @@ mod theme {
 pub const CURSOR_ICON: &str = "🧨";
 /// Go's multi-select tick.
 pub const SELECTED_ICON: &str = "✔";
+/// Marks the search field on the tips line.
+pub const SEARCH_ICON: &str = "🔍";
 
 /// Renders one frame. Kept free of terminal calls so it can be tested.
 pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> {
@@ -372,15 +379,17 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
     // The tips line doubles as the search line: the query is appended to it, so
     // the list does not lose a row to a separate prompt.
     let mut tips = format!("{}{}{}", theme::FAINT, lang.help_tips(), theme::RESET);
-    if model.searching() || !model.query().is_empty() {
+    if model.searching() {
         tips.push_str(&format!(
-            "   {}{}/ {}{}{}",
+            "   {}{}{} {}{}{}",
             theme::BLUE,
             theme::BOLD,
-            model.query(),
-            if model.searching() { "▏" } else { "" },
-            theme::RESET
+            SEARCH_ICON,
+            theme::RESET,
+            theme::DEFAULT,
+            model.query()
         ));
+        tips.push('▏');
     }
     lines.push(tips);
 
@@ -646,12 +655,19 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
 
     // `TSSH_PICKER_DUMP=1` renders one frame and exits: no terminal needed, so
     // the layout can be checked (and diffed) without a real one. Its value is
-    // how many rows to move down first, e.g. `TSSH_PICKER_DUMP=3`.
+    // how many rows to move down first, e.g. `TSSH_PICKER_DUMP=3`;
+    // `TSSH_PICKER_SEARCH=rock` also enters search mode with that query.
     if let Some(value) = std::env::var_os("TSSH_PICKER_DUMP") {
         let mut model = PickerModel::new(items);
         let downs: usize = value.to_string_lossy().parse().unwrap_or(0);
         for _ in 0..downs {
             model.on_key(Key::Down);
+        }
+        if let Ok(query) = std::env::var("TSSH_PICKER_SEARCH") {
+            model.on_key(Key::ToggleSearch);
+            for ch in query.chars() {
+                model.on_key(Key::Char(ch));
+            }
         }
         let size = terminal::size().unwrap_or((100, 30));
         for line in render(&model, lang, size) {
@@ -769,12 +785,12 @@ mod tests {
 
     /// The query shares the tips line, and shows a caret while editing.
     #[test]
-    fn the_query_sits_on_the_tips_line() {
+    fn the_query_only_shows_while_searching() {
         let mut model = PickerModel::new(items());
         let frame = plain(&render(&model, Lang::English, (100, 30)));
         assert!(
-            !frame[0].contains("   / "),
-            "no query yet, so no search segment: {:?}",
+            !frame[0].contains(SEARCH_ICON),
+            "not searching, so no icon: {:?}",
             frame[0]
         );
         model.on_key(Key::ToggleSearch);
@@ -782,11 +798,16 @@ mod tests {
             model.on_key(Key::Char(ch));
         }
         let frame = plain(&render(&model, Lang::English, (100, 30)));
-        assert!(frame[0].ends_with("/ rock▏"), "{:?}", frame[0]);
-        // Leaving search keeps the query, without the caret.
+        assert!(
+            frame[0].ends_with(&format!("{SEARCH_ICON} rock▏")),
+            "{:?}",
+            frame[0]
+        );
+        // Leaving search hides the query and drops the filter with it.
         model.on_key(Key::Escape);
         let frame = plain(&render(&model, Lang::English, (100, 30)));
-        assert!(frame[0].ends_with("/ rock"), "{:?}", frame[0]);
+        assert!(!frame[0].contains(SEARCH_ICON), "{:?}", frame[0]);
+        assert!(frame[1].contains("office"), "{:?}", frame[1]);
     }
 
     #[test]
@@ -834,8 +855,9 @@ mod tests {
         assert_eq!(model.selected_host().as_deref(), Some("rocky-dev"));
         model.on_key(Key::ToggleSearch);
         assert!(!model.searching());
-        // Leaving search keeps the query, like Go's prompt.
-        assert_eq!(model.query(), "rock");
+        // Leaving search clears the query, since nothing displays it then.
+        assert_eq!(model.query(), "");
+        assert_eq!(model.matched(), 3);
     }
 
     #[test]
