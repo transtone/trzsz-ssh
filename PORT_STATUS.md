@@ -1,7 +1,9 @@
 # tssh 移植进度（Go → Rust）
 
-基线：Go 侧 **64 个非测试文件 / 21,875 行**（`tssh/` + `internal/` + `cmd/`）。
+基线：Go 侧 **64 个非测试文件 / 21,875 行**（`golang/tssh/` + `golang/internal/` + `golang/cmd/`）。
 下表按功能域列出 Go 文件与 Rust 现状，用来回答"还剩多少"。
+
+仓库现在是纯 Rust 分支：crate 在根目录，Go 源码作为参考保留在本地 `golang/`（已被 git 忽略）。
 
 图例：✅ 已实现　🟡 部分实现　⬜ 未开始
 

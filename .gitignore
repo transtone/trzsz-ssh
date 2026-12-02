@@ -1,32 +1,20 @@
-# Binaries for programs and plugins
+### Binaries for programs and plugins
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
 
-# Test binary, built with `go test -c`
-*.test
-
-# Output of the go coverage tool, specifically when used with LiteIDE
-*.out
-
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
-go.work
-
-bin/
-debian/files
+# Rust build output
+/target/
+# Some setups ignore `bin/` globally; the crate keeps its binaries there.
+!/src/bin/
 
 *.swp
 *.swo
 
 dist/
 vendor/
-/target/
-# bin/ is ignored for Go artifacts; the Rust crate keeps sources there
-!/src/bin/
 
+# The Go sources are kept locally as the reference implementation.
 /golang/
