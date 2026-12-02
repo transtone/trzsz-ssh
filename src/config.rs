@@ -20,6 +20,8 @@ pub struct ResolvedHost {
     pub identity_files: Vec<PathBuf>,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
+    /// `ForwardAgent yes|no` from the config, when it says anything.
+    pub forward_agent: Option<bool>,
 }
 
 impl ResolvedHost {
@@ -219,6 +221,12 @@ impl SshConfigFile {
                 .proxy_command
                 .clone()
                 .or_else(|| unsupported(&params, "ProxyCommand")),
+            forward_agent: unsupported(&params, "ForwardAgent").map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "yes" | "true" | "on" | "1"
+                )
+            }),
         })
     }
 }

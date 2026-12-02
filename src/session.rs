@@ -3,6 +3,8 @@
 //! the bytes pass through a `TrzszFilter`, like `tssh/trzsz.go` does.
 
 use std::io::{IsTerminal, Read, Write};
+
+use anyhow::anyhow;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,6 +28,10 @@ pub struct SessionOptions {
     pub no_stdin: bool,
     /// `-o EscapeChar=` / `-o ConsoleEscapeTime=`; `None` disables the console.
     pub escape: Option<crate::escape::EscapeConfig>,
+    /// `-A` (or `ForwardAgent yes`): serve the local agent to the remote side.
+    pub forward_agent: bool,
+    /// `-s`: the command is a subsystem name.
+    pub subsystem: bool,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
     pub upload_files: Vec<String>,
     /// `--download-path`: where received files go.
@@ -58,6 +64,19 @@ pub async fn run(
         anyhow::bail!("--upload-file needs a pty session (drop -T, or add -t)");
     }
 
+    // `-A`: ask the server to open agent channels back to us, which
+    // `ClientHandler::server_channel_open_agent_forward` then serves.
+    if options.forward_agent {
+        match connection.channel.agent_forward(true).await {
+            Ok(()) => {
+                if std::env::var("TRZSZ_DEBUG").is_ok() {
+                    eprintln!("tssh: agent forwarding requested");
+                }
+            }
+            Err(err) => eprintln!("tssh: agent forwarding refused: {err}"),
+        }
+    }
+
     let (cols, rows) = terminal_size();
     if want_pty {
         connection
@@ -67,17 +86,29 @@ pub async fn run(
             .context("request pty")?;
     }
 
-    match &command {
-        Some(command) => connection
+    // `-s` names a subsystem (sftp, ...) rather than a command.
+    if options.subsystem {
+        let name = command
+            .clone()
+            .ok_or_else(|| anyhow!("-s needs a subsystem name"))?;
+        connection
             .channel
-            .exec(true, command.as_bytes().to_vec())
+            .request_subsystem(true, name)
             .await
-            .context("exec command")?,
-        None => connection
-            .channel
-            .request_shell(true)
-            .await
-            .context("request shell")?,
+            .context("request subsystem")?;
+    } else {
+        match &command {
+            Some(command) => connection
+                .channel
+                .exec(true, command.as_bytes().to_vec())
+                .await
+                .context("exec command")?,
+            None => connection
+                .channel
+                .request_shell(true)
+                .await
+                .context("request shell")?,
+        }
     }
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();
@@ -177,6 +208,13 @@ pub async fn run(
     loop {
         tokio::select! {
             message = channel.wait() => {
+                // `TRZSZ_DEBUG=1` shows every channel event, which is how the
+                // "subsystem request failed" hang was tracked down.
+                if std::env::var("TRZSZ_DEBUG").is_ok()
+                    && !matches!(message, Some(ChannelMsg::Data { .. }))
+                {
+                    eprintln!("tssh: channel event {message:?}");
+                }
                 match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                         // The filter loop can stop on its own; never let that
@@ -200,6 +238,14 @@ pub async fn run(
                     }
                     Some(ChannelMsg::ExitStatus { exit_status: status }) => {
                         exit_status = Some(status);
+                    }
+                    // A refused request (`-s nosuch`, a pty it will not give us)
+                    // must end the session; ignoring it hangs forever, which is
+                    // what `-s` used to do.
+                    Some(ChannelMsg::Failure) => {
+                        eprintln!("tssh: the server refused the request");
+                        exit_status = Some(255);
+                        break;
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                     _ => {}

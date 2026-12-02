@@ -150,6 +150,9 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 trace_log: args.trace_log,
                 no_stdin: args.no_stdin,
                 escape: tssh::escape::EscapeConfig::from_options(&args.option),
+                forward_agent: (args.forward_agent || options.forward_agent)
+                    && !args.no_forward_agent,
+                subsystem: args.subsystem,
                 ..SessionOptions::new()
             },
         )

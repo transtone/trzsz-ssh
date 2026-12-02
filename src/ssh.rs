@@ -47,6 +47,8 @@ pub struct ConnectOptions {
     pub proxy_jump: Option<String>,
     /// `ProxyCommand` for this hop.
     pub proxy_command: Option<String>,
+    /// `-A` or `ForwardAgent yes`: serve the ssh agent to the remote side.
+    pub forward_agent: bool,
 }
 
 impl ConnectOptions {
@@ -64,6 +66,7 @@ impl ConnectOptions {
             password: None,
             proxy_jump: host.proxy_jump.clone(),
             proxy_command: host.proxy_command.clone(),
+            forward_agent: host.forward_agent.unwrap_or(false),
         }
     }
 }
@@ -102,6 +105,28 @@ impl client::Handler for ClientHandler {
                 Ok(socket) => crate::forward::pump(channel, socket).await,
                 Err(err) => {
                     eprintln!("tssh: remote forward cannot reach {host}:{host_port}: {err}");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// `-A`: the server opened an agent channel; hand it the local agent.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<Msg>,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        tokio::spawn(async move {
+            match agent_stream(false).await {
+                Some(stream) => {
+                    let mut stream = stream;
+                    let mut remote = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut remote).await;
+                }
+                None => {
+                    eprintln!("tssh: agent forwarding requested but there is no local agent");
+                    let _ = channel.close().await;
                 }
             }
         });
@@ -390,6 +415,14 @@ async fn authenticate(
         return Ok(());
     }
 
+    // keyboard-interactive is what 2FA and OTP servers use (Go `login.go`'s
+    // auth chain). Try it when the server offers it.
+    if offers_keyboard_interactive(&remaining)
+        && keyboard_interactive(handle, options, verbose).await?
+    {
+        return Ok(());
+    }
+
     // Ask for a password only when the server still accepts one.
     if let Some(methods) = &remaining
         && !methods.iter().any(|method| method == "password")
@@ -417,6 +450,76 @@ async fn authenticate(
             methods(&remaining_methods).join(", ")
         )),
     }
+}
+
+/// True when the server lists `keyboard-interactive`, or when it has not told
+/// us anything yet (the first attempt's `remaining_methods` is empty).
+fn offers_keyboard_interactive(remaining: &Option<Vec<String>>) -> bool {
+    match remaining {
+        Some(methods) => methods
+            .iter()
+            .any(|method| method == "keyboard-interactive"),
+        None => true,
+    }
+}
+
+/// `keyboard-interactive`: the server asks, we answer, repeat until it decides.
+async fn keyboard_interactive(
+    handle: &mut Handle<ClientHandler>,
+    options: &ConnectOptions,
+    verbose: bool,
+) -> Result<bool> {
+    use russh::client::KeyboardInteractiveAuthResponse as Response;
+
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(options.user.clone(), None::<String>)
+        .await
+        .context("keyboard-interactive authentication")?;
+    loop {
+        match response {
+            Response::Success => return Ok(true),
+            Response::Failure { .. } => return Ok(false),
+            Response::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if verbose || !name.is_empty() {
+                    if !name.is_empty() {
+                        eprintln!("{name}");
+                    }
+                    if !instructions.is_empty() {
+                        eprintln!("{instructions}");
+                    }
+                }
+                let mut answers = Vec::with_capacity(prompts.len());
+                for prompt in &prompts {
+                    answers.push(ask(&prompt.prompt, prompt.echo)?);
+                }
+                response = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .context("keyboard-interactive response")?;
+            }
+        }
+    }
+}
+
+/// A single answer: `echo` decides whether the terminal shows what is typed.
+fn ask(text: &str, echo: bool) -> Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return Err(anyhow!("cannot answer \"{text}\": stdin is not a tty"));
+    }
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{text}")?;
+    stderr.flush()?;
+    if !echo {
+        return rpassword::read_password().context("read answer");
+    }
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    Ok(answer.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// A single public-key attempt.
@@ -454,17 +557,18 @@ fn candidate_keys(options: &ConnectOptions) -> Vec<PathBuf> {
 }
 
 /// Whatever stream the agent listens on, so one code path covers both platforms.
-trait AgentIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+pub(crate) trait AgentIo:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+{
+}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> AgentIo for T {}
-type AgentStream = Box<dyn AgentIo>;
+pub(crate) type AgentStream = Box<dyn AgentIo>;
 
-/// The ssh agent: `SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on
-/// Windows (that is what the Windows `ssh-agent` service exposes).
-async fn agent_client(
-    verbose: bool,
-) -> Option<russh::keys::agent::client::AgentClient<AgentStream>> {
-    use russh::keys::agent::client::AgentClient;
-
+/// The raw agent stream: `SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe
+/// on Windows (that is what the Windows `ssh-agent` service exposes).
+///
+/// Used both for key authentication and for `-A` forwarding.
+pub(crate) async fn agent_stream(verbose: bool) -> Option<AgentStream> {
     #[cfg(unix)]
     {
         let path = match std::env::var("SSH_AUTH_SOCK") {
@@ -477,7 +581,7 @@ async fn agent_client(
             }
         };
         match tokio::net::UnixStream::connect(&path).await {
-            Ok(stream) => Some(AgentClient::connect(Box::new(stream) as AgentStream)),
+            Ok(stream) => Some(Box::new(stream) as AgentStream),
             Err(err) => {
                 if verbose {
                     eprintln!("tssh: no ssh agent at {path}: {err}");
@@ -493,7 +597,7 @@ async fn agent_client(
         // The named pipe the Windows `ssh-agent` service creates.
         const PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
         match ClientOptions::new().open(PIPE) {
-            Ok(stream) => Some(AgentClient::connect(Box::new(stream) as AgentStream)),
+            Ok(stream) => Some(Box::new(stream) as AgentStream),
             Err(err) => {
                 if verbose {
                     eprintln!("tssh: no ssh agent on {PIPE}: {err}");
@@ -508,6 +612,15 @@ async fn agent_client(
         let _ = verbose;
         None
     }
+}
+
+/// The agent as a client, for key authentication.
+async fn agent_client(
+    verbose: bool,
+) -> Option<russh::keys::agent::client::AgentClient<AgentStream>> {
+    Some(russh::keys::agent::client::AgentClient::connect(
+        agent_stream(verbose).await?,
+    ))
 }
 
 async fn try_agent(

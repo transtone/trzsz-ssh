@@ -270,10 +270,8 @@ impl Args {
                 flags.push(name);
             }
         };
-        check(self.forward_agent, "-A/--forward-agent");
         check(self.gateway, "-g");
         check(self.background, "-f");
-        check(self.subsystem, "-s");
         check(self.cipher_spec.is_some(), "-c");
         check(self.proxy_jump.is_some(), "-J/ProxyJump");
         check(self.x11_forward || self.x11_trusted, "-X/-Y");
