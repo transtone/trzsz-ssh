@@ -110,24 +110,15 @@ pub async fn run(
 
     // with trzsz: the filter owns stdin, and every request it makes travels to
     // the server through `requests`.
-    let input_stop = crate::input::stop_handle();
     let mut filter = if want_pty && options.trzsz {
-        Some(FilterPump::spawn(
-            cols,
-            &options,
-            tunnel_tx,
-            input_stop.clone(),
-        )?)
+        Some(FilterPump::spawn(cols, &options, tunnel_tx)?)
     } else {
         None
     };
 
-    // Bytes typed before this session belong to whatever ran before it (e.g. the
-    // picker); dropping them keeps a stale key from being sent to the server.
-    crate::input::drain();
     let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     if filter.is_none() {
-        spawn_stdin_pump(stdin_tx.clone(), input_stop.clone());
+        spawn_stdin_pump(stdin_tx.clone());
     }
 
     loop {
@@ -144,7 +135,7 @@ pub async fn run(
                             );
                             let _ = stdout.flush();
                             filter = None;
-                            spawn_stdin_pump(stdin_tx.clone(), input_stop.clone());
+                            spawn_stdin_pump(stdin_tx.clone());
                         }
                         match filter.as_mut() {
                             Some(filter) => filter.feed(&data),
@@ -191,17 +182,11 @@ pub async fn run(
         }
     }
 
-    // Stop every stdin consumer before returning: a thread still blocked on the
-    // shared stream would swallow the next consumer's first key (the picker's
-    // `Esc`).
-    input_stop.store(true, std::sync::atomic::Ordering::SeqCst);
     // Dropping the inbound sender ends the filter's reader (EOF); joining it
     // lets it flush whatever it still holds.
     if let Some(filter) = filter {
         filter.finish();
     }
-    // Give the readers one poll interval to notice the stop flag.
-    std::thread::sleep(Duration::from_millis(120));
     Ok(exit_status.map_or(0, |status| status as i32))
 }
 
@@ -323,21 +308,19 @@ fn pump_tunnel(listener: std::net::TcpListener, bridge: crate::bridge::Bridge) {
     let _ = reader.join();
 }
 
-/// Forwards keystrokes into the session until it ends.
-fn spawn_stdin_pump(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>, stop: crate::input::Stop) {
-    // `crate::input` owns the single stdin reader; this thread only moves bytes
-    // from there into the async loop.
-    let keys = crate::input::receiver();
+/// Turns keystrokes into channel chunks until stdin ends.
+fn spawn_stdin_pump(tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
     std::thread::spawn(move || {
-        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-            match keys.recv_timeout(Duration::from_millis(100)) {
-                Ok(chunk) => {
-                    if tx.send(chunk).is_err() {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 8192];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
                         return;
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
             }
         }
     });
@@ -358,7 +341,6 @@ impl FilterPump {
         cols: u32,
         options: &SessionOptions,
         tunnels: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
-        input_stop: crate::input::Stop,
     ) -> Result<Self> {
         let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -369,7 +351,7 @@ impl FilterPump {
         trzsz::proto::set_affected_by_windows(false);
 
         let mut filter = TrzszFilter::new(
-            Box::new(crate::input::InputReader::new(input_stop)),
+            Box::new(std::io::stdin()),
             Box::new(std::io::stdout()),
             Box::new(ChannelWriter::new(requests_tx)),
             Box::new(ChannelReader::new(inbound_rx)),

@@ -5,17 +5,11 @@
 //! Keys: printable characters filter (case-insensitive), `Up`/`Down`,
 //! `Ctrl-P`/`Ctrl-N`, `Ctrl-K`/`Ctrl-J`, `j`/`k` while the query is empty,
 //! `PageUp`/`PageDown`, `Enter` connects, `Esc`/`Ctrl-C` quits.
-//!
-//! Keys are read from [`crate::input`] rather than straight from the console:
-//! the ssh session reads the same stream, and only one reader may exist per
-//! process or the first key after a session goes missing.
 
 use std::io::{IsTerminal, Write};
-use std::time::Duration;
 
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
-
-use crate::input;
 
 /// Filter + selection state, kept free of terminal code so it can be tested.
 #[derive(Debug, Default)]
@@ -62,33 +56,43 @@ impl PickerState {
     }
 
     /// Feed one key. Returns the outcome once a key decides the session.
-    pub fn on_key(&mut self, key: Key) -> Option<Choice> {
-        // `j`/`k` navigate only while the query is empty; otherwise they are
-        // typed like any other character.
-        let key = match key {
-            Key::Char('j') if self.query.is_empty() => Key::Down,
-            Key::Char('k') if self.query.is_empty() => Key::Up,
-            other => other,
-        };
-        match key {
-            Key::Cancel => return Some(Choice::Cancelled),
-            Key::Enter => {
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Choice> {
+        match key.code {
+            KeyCode::Esc => return Some(Choice::Cancelled),
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Some(Choice::Cancelled);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.clear(),
+            KeyCode::Char('n' | 'j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_by(1)
+            }
+            KeyCode::Char('p' | 'k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.move_by(-1)
+            }
+            // Other Ctrl+ chords are reserved, never typed into the query.
+            KeyCode::Char(_) if key.modifiers.contains(KeyModifiers::CONTROL) => {}
+            KeyCode::Enter => {
                 return Some(match self.selected_host() {
                     Some(host) => Choice::Host(host),
                     None => Choice::Cancelled,
                 });
             }
-            Key::Up => self.move_by(-1),
-            Key::Down => self.move_by(1),
-            Key::PageUp => self.move_by(-10),
-            Key::PageDown => self.move_by(10),
-            Key::Home => self.selected = 0,
-            Key::End => self.selected = self.visible().len().saturating_sub(1),
-            Key::Clear => self.clear(),
-            Key::Backspace => self.backspace(),
-            Key::Char(ch) => self.push(ch),
+            KeyCode::Up | KeyCode::Char('k') if self.arrow(key) => self.move_by(-1),
+            KeyCode::Down | KeyCode::Char('j') if self.arrow(key) => self.move_by(1),
+            KeyCode::PageUp => self.move_by(-10),
+            KeyCode::PageDown => self.move_by(10),
+            KeyCode::Home => self.selected = 0,
+            KeyCode::End => self.selected = self.visible().len().saturating_sub(1),
+            KeyCode::Backspace => self.backspace(),
+            KeyCode::Char(ch) => self.push(ch),
+            _ => {}
         }
         None
+    }
+
+    /// `j`/`k` navigate only while the query is empty; otherwise they are typed.
+    fn arrow(&self, key: KeyEvent) -> bool {
+        !matches!(key.code, KeyCode::Char(_)) || self.query.is_empty()
     }
 
     fn clear(&mut self) {
@@ -117,22 +121,6 @@ impl PickerState {
     }
 }
 
-/// A key, decoded from the raw byte stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Key {
-    Char(char),
-    Backspace,
-    Enter,
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Home,
-    End,
-    Clear,
-    Cancel,
-}
-
 /// What the picker returned.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -151,14 +139,8 @@ pub fn pick(hosts: Vec<String>) -> anyhow::Result<Choice> {
     }
 
     let mut state = PickerState::new(hosts);
-    // Raw mode must be on *before* the shared reader is created: a console read
-    // that is already pending in line mode waits for an Enter and swallows a
-    // lone `Esc`.
     enable_raw_mode()?;
-    // Bytes typed before the list appeared belong to the previous consumer.
-    input::drain();
-    let keys = input::receiver();
-    let outcome = event_loop(&mut state, &keys);
+    let outcome = event_loop(&mut state);
     disable_raw_mode()?;
 
     // Report the choice the way Go does: leave a plain line behind.
@@ -171,164 +153,20 @@ pub fn pick(hosts: Vec<String>) -> anyhow::Result<Choice> {
     outcome
 }
 
-fn event_loop(
-    state: &mut PickerState,
-    keys: &crossbeam_channel::Receiver<Vec<u8>>,
-) -> anyhow::Result<Choice> {
+fn event_loop(state: &mut PickerState) -> anyhow::Result<Choice> {
     let mut screen = Screen::default();
-    let mut decoder = Decoder::default();
     loop {
-        // Redraw only after the selection or the query changed, not 20 times a
-        // second while waiting for a key.
-        if screen.dirty {
-            screen.draw(state)?;
-            screen.dirty = false;
-        }
-        let Ok(chunk) = keys.recv_timeout(Duration::from_millis(50)) else {
-            // A lone `ESC` has no terminator: after the quiet window it is Esc.
-            if let Some(key) = decoder.flush()
-                && let Some(choice) = state.on_key(key)
-            {
-                screen.erase();
-                return Ok(choice);
-            }
+        screen.draw(state)?;
+        let Event::Key(key) = event::read()? else {
             continue;
         };
-        if std::env::var("PICKER_DEBUG").is_ok() {
-            eprintln!("[picker] bytes {:?}", String::from_utf8_lossy(&chunk));
+        if key.kind != KeyEventKind::Press {
+            continue;
         }
-        for key in decoder.feed(&chunk) {
-            screen.dirty = true;
-            if let Some(choice) = state.on_key(key) {
-                screen.erase();
-                return Ok(choice);
-            }
+        if let Some(choice) = state.on_key(key) {
+            screen.erase();
+            return Ok(choice);
         }
-    }
-}
-
-/// Turns raw terminal bytes into [`Key`]s.
-#[derive(Default)]
-struct Decoder {
-    pending: Vec<u8>,
-}
-
-impl Decoder {
-    /// Bytes collected since the last complete key.
-    fn feed(&mut self, chunk: &[u8]) -> Vec<Key> {
-        self.pending.extend_from_slice(chunk);
-        let mut keys = Vec::new();
-        while let Some(key) = self.take_one() {
-            keys.push(key);
-        }
-        keys
-    }
-
-    /// Give up waiting for the rest of an escape sequence.
-    fn flush(&mut self) -> Option<Key> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        // An unterminated escape sequence is a lone `ESC` from the user.
-        let key = self.pending[0] == 0x1b;
-        self.pending.clear();
-        key.then_some(Key::Cancel)
-    }
-
-    fn take_one(&mut self) -> Option<Key> {
-        let first = *self.pending.first()?;
-        match first {
-            0x1b => {
-                if self.pending.len() == 1 {
-                    return None; // maybe the start of an escape sequence
-                }
-                if !matches!(self.pending.get(1), Some(b'[') | Some(b'O')) {
-                    // Alt+key and friends: ignore the modifier.
-                    self.pending.drain(..2);
-                    return Some(Key::Cancel);
-                }
-                // Wait for the rest of a `CSI` / `SS3` sequence.
-                let code = self.pending.get(2).copied()?;
-                let (key, used) = match code {
-                    b'A' => (Key::Up, 1),
-                    b'B' => (Key::Down, 1),
-                    b'H' => (Key::Home, 1),
-                    b'F' => (Key::End, 1),
-                    b'5' | b'6' => match self.pending.get(3).copied() {
-                        None => return None,
-                        Some(b'~') => (
-                            if code == b'5' {
-                                Key::PageUp
-                            } else {
-                                Key::PageDown
-                            },
-                            2,
-                        ),
-                        Some(_) => {
-                            self.pending.drain(..2);
-                            return self.take_one();
-                        }
-                    },
-                    _ => {
-                        // Unknown sequence: drop `ESC [` and keep going.
-                        self.pending.drain(..2);
-                        return self.take_one();
-                    }
-                };
-                self.pending.drain(..2 + used);
-                Some(key)
-            }
-            0x7f | 0x08 => {
-                self.pending.remove(0);
-                Some(Key::Backspace)
-            }
-            b'\r' | b'\n' => {
-                self.pending.remove(0);
-                Some(Key::Enter)
-            }
-            0x03 => {
-                self.pending.remove(0);
-                Some(Key::Cancel)
-            }
-            0x15 => {
-                self.pending.remove(0);
-                Some(Key::Clear)
-            }
-            0x0e => {
-                self.pending.remove(0);
-                Some(Key::Down)
-            }
-            0x10 => {
-                self.pending.remove(0);
-                Some(Key::Up)
-            }
-            0x00..=0x1f => {
-                // Other control chords are swallowed.
-                self.pending.remove(0);
-                self.take_one()
-            }
-            _ => {
-                // Decode one UTF-8 character.
-                let len = utf8_len(first);
-                if self.pending.len() < len {
-                    return None;
-                }
-                let bytes: Vec<u8> = self.pending.drain(..len).collect();
-                let text = String::from_utf8_lossy(&bytes);
-                let ch = text.chars().next().unwrap_or('\u{fffd}');
-                // `j`/`k` navigate only while the query is empty.
-                Some(Key::Char(ch))
-            }
-        }
-    }
-}
-
-fn utf8_len(first: u8) -> usize {
-    match first {
-        0x00..=0x7f => 1,
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        _ => 4,
     }
 }
 
@@ -337,8 +175,6 @@ fn utf8_len(first: u8) -> usize {
 struct Screen {
     /// How many rows the previous frame occupied (the prompt line is the last).
     drawn: usize,
-    /// Set when the list has to be repainted.
-    dirty: bool,
 }
 
 impl Screen {
@@ -416,11 +252,19 @@ mod tests {
         ])
     }
 
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
     #[test]
     fn filters_case_insensitively() {
         let mut state = state();
-        state.on_key(Key::Char('L'));
-        state.on_key(Key::Char('T'));
+        state.on_key(key(KeyCode::Char('L')));
+        state.on_key(key(KeyCode::Char('T')));
         assert_eq!(state.visible(), vec!["delta"]);
         assert_eq!(state.selected_host().as_deref(), Some("delta"));
     }
@@ -428,20 +272,21 @@ mod tests {
     #[test]
     fn backspace_restores_everything() {
         let mut state = state();
-        state.on_key(Key::Char('z'));
+        state.on_key(key(KeyCode::Char('z')));
         assert!(state.visible().is_empty());
-        state.on_key(Key::Backspace);
+        state.on_key(key(KeyCode::Backspace));
         assert_eq!(state.visible().len(), 4);
     }
 
     #[test]
     fn selection_clamps_at_both_ends() {
         let mut state = state();
-        state.on_key(Key::Up);
+        state.on_key(key(KeyCode::Up));
         assert_eq!(state.selected_index(), 0);
-        for _ in 0..4 {
-            state.on_key(Key::Down);
-        }
+        state.on_key(key(KeyCode::Down));
+        state.on_key(key(KeyCode::Down));
+        state.on_key(key(KeyCode::Down));
+        state.on_key(key(KeyCode::Down));
         assert_eq!(state.selected_index(), 3);
         assert_eq!(state.selected_host().as_deref(), Some("delta"));
     }
@@ -449,107 +294,76 @@ mod tests {
     #[test]
     fn vim_keys_navigate_while_the_query_is_empty() {
         let mut state = state();
-        state.on_key(Key::Char('j'));
-        state.on_key(Key::Char('j'));
+        state.on_key(key(KeyCode::Char('j')));
+        state.on_key(key(KeyCode::Char('j')));
         assert_eq!(state.selected_index(), 2);
         assert_eq!(state.query(), "");
-        state.on_key(Key::Char('k'));
+        state.on_key(key(KeyCode::Char('k')));
         assert_eq!(state.selected_index(), 1);
     }
 
     #[test]
     fn vim_keys_are_typed_once_searching() {
         let mut state = state();
-        for ch in "gam".chars() {
-            state.on_key(Key::Char(ch));
-        }
+        state.on_key(key(KeyCode::Char('g')));
+        state.on_key(key(KeyCode::Char('a')));
+        state.on_key(key(KeyCode::Char('m')));
         assert_eq!(state.query(), "gam");
         assert_eq!(state.selected_host().as_deref(), Some("gamma"));
-        state.on_key(Key::Char('k'));
+        // `k` would be part of the query, not a move.
+        state.on_key(key(KeyCode::Char('k')));
         assert_eq!(state.query(), "gamk");
+    }
+
+    #[test]
+    fn ctrl_n_and_ctrl_k_move_without_adding_to_the_query() {
+        let mut state = state();
+        state.on_key(ctrl(KeyCode::Char('n')));
+        assert_eq!(state.selected_index(), 1);
+        assert_eq!(state.query(), "");
+        state.on_key(ctrl(KeyCode::Char('p')));
+        assert_eq!(state.selected_index(), 0);
+    }
+
+    #[test]
+    fn selection_resets_when_the_query_changes() {
+        let mut state = state();
+        state.on_key(key(KeyCode::Down));
+        state.on_key(key(KeyCode::Down));
+        assert_eq!(state.selected_index(), 2);
+        state.on_key(key(KeyCode::Char('m')));
+        assert_eq!(state.selected_index(), 0);
+        assert_eq!(state.selected_host().as_deref(), Some("gamma"));
     }
 
     #[test]
     fn enter_returns_the_highlighted_host_and_escape_cancels() {
         let mut state = state();
-        state.on_key(Key::Down);
-        assert_eq!(state.on_key(Key::Enter), Some(Choice::Host("beta".into())));
-        assert_eq!(state.on_key(Key::Cancel), Some(Choice::Cancelled));
+        state.on_key(key(KeyCode::Down));
+        assert_eq!(
+            state.on_key(key(KeyCode::Enter)),
+            Some(Choice::Host("beta".into()))
+        );
+        assert_eq!(state.on_key(key(KeyCode::Esc)), Some(Choice::Cancelled));
     }
 
     #[test]
-    fn clear_and_home_end_behave() {
+    fn ctrl_u_clears_the_query_and_right_arrow_does_not_move() {
         let mut state = state();
-        state.on_key(Key::Char('d'));
-        state.on_key(Key::Clear);
+        state.on_key(key(KeyCode::Char('d')));
+        state.on_key(ctrl(KeyCode::Char('u')));
         assert_eq!(state.query(), "");
-        state.on_key(Key::End);
-        assert_eq!(state.selected_host().as_deref(), Some("delta"));
-        state.on_key(Key::Home);
-        assert_eq!(state.selected_host().as_deref(), Some("alpha"));
+        state.on_key(key(KeyCode::Right));
+        assert_eq!(state.selected_index(), 0);
+        assert_eq!(state.query(), "");
     }
 
     #[test]
     fn empty_match_selects_nothing() {
         let mut state = state();
-        state.on_key(Key::Char('q'));
+        state.on_key(key(KeyCode::Char('q')));
         assert_eq!(state.selected_host(), None);
-        state.on_key(Key::Down);
+        state.on_key(key(KeyCode::Down));
         assert_eq!(state.selected_index(), 0);
-    }
-
-    /// The whole loop, not just the decoder: a lone ESC must end it.
-    #[test]
-    fn a_lone_escape_in_the_stream_cancels() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut state = PickerState::new(vec!["alpha".into()]);
-        tx.send(vec![0x1b]).unwrap();
-        assert_eq!(event_loop(&mut state, &rx).unwrap(), Choice::Cancelled);
-    }
-
-    /// Enter over the shared stream still picks the highlighted host.
-    #[test]
-    fn enter_over_the_stream_picks_a_host() {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let mut state = PickerState::new(vec!["alpha".into(), "beta".into()]);
-        tx.send(vec![b'j']).unwrap();
-        tx.send(vec![b'\r']).unwrap();
-        assert_eq!(
-            event_loop(&mut state, &rx).unwrap(),
-            Choice::Host("beta".into())
-        );
-    }
-
-    #[test]
-    fn decodes_arrows_backspace_and_utf8() {
-        let mut decoder = Decoder::default();
-        assert_eq!(decoder.feed(b"\x1b[A"), vec![Key::Up]);
-        assert_eq!(decoder.feed(b"\x1b[6~"), vec![Key::PageDown]);
-        assert_eq!(decoder.feed(&[0x7f]), vec![Key::Backspace]);
-        assert_eq!(decoder.feed(b"a"), vec![Key::Char('a')]);
-        assert_eq!(decoder.feed("中".as_bytes()), vec![Key::Char('中')]);
-    }
-
-    #[test]
-    fn an_escape_split_across_reads_is_an_arrow() {
-        let mut decoder = Decoder::default();
-        assert!(decoder.feed(b"\x1b").is_empty());
-        assert!(decoder.feed(b"[").is_empty());
-        assert_eq!(decoder.feed(b"B"), vec![Key::Down]);
-    }
-
-    /// A lone `ESC` only becomes Esc after the quiet window (`flush`).
-    #[test]
-    fn a_lone_escape_cancels() {
-        let mut decoder = Decoder::default();
-        assert!(decoder.feed(b"\x1b").is_empty());
-        assert_eq!(decoder.flush(), Some(Key::Cancel));
-    }
-
-    #[test]
-    fn control_chords_other_than_the_supported_ones_are_swallowed() {
-        let mut decoder = Decoder::default();
-        assert!(decoder.feed(&[0x01]).is_empty());
-        assert_eq!(decoder.feed(b"x"), vec![Key::Char('x')]);
     }
 }
