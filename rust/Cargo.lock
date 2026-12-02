@@ -2745,8 +2745,8 @@ dependencies = [
 
 [[package]]
 name = "trzsz"
-version = "1.2.8"
-source = "git+https://github.com/transtone/trzsz-rust?branch=main#cc3518728122f87315001b59fc777fd8859ef912"
+version = "1.2.9"
+source = "git+https://github.com/transtone/trzsz-rust?branch=main#41254a7de85e4be4f519db87cd4feb0fcd5484bc"
 dependencies = [
  "arboard",
  "base64",
