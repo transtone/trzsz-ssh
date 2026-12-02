@@ -2785,6 +2785,7 @@ dependencies = [
  "tokio",
  "trzsz",
  "unicode-width",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

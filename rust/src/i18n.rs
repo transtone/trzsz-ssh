@@ -30,23 +30,84 @@ pub enum Action {
 }
 
 impl Lang {
-    /// Detects the language once, from the environment.
+    /// Detects the language once: an explicit `TSSH_LANG`, then the POSIX locale
+    /// variables, then the operating system's own language.
     pub fn current() -> Lang {
         static LANG: OnceLock<Lang> = OnceLock::new();
         *LANG.get_or_init(|| {
             if let Some(value) = std::env::var_os("TSSH_LANG") {
                 return Lang::from_name(&value.to_string_lossy());
             }
-            let locale = std::env::var("LC_ALL")
-                .or_else(|_| std::env::var("LC_MESSAGES"))
-                .or_else(|_| std::env::var("LANG"))
-                .unwrap_or_default();
-            if locale.to_lowercase().contains("zh") {
-                Lang::Chinese
-            } else {
-                Lang::English
+            if let Some(lang) = Lang::from_posix_locale() {
+                return lang;
             }
+            if let Some(lang) = Lang::from_os() {
+                return lang;
+            }
+            Lang::English
         })
+    }
+
+    /// `LC_ALL` / `LC_MESSAGES` / `LANG`, when one of them names a language.
+    fn from_posix_locale() -> Option<Lang> {
+        for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(value) = std::env::var(name)
+                && let Some(lang) = Lang::from_locale_value(&value)
+            {
+                return Some(lang);
+            }
+        }
+        None
+    }
+
+    /// One `LANG` style value: `zh_CN.UTF-8`, `en_US`, `C`, `POSIX`, `zh-Hans`.
+    fn from_locale_value(value: &str) -> Option<Lang> {
+        let value = value.trim().to_lowercase();
+        // `C`, `POSIX` and empty mean "no opinion".
+        if value.is_empty() || value == "c" || value == "posix" {
+            return None;
+        }
+        if value.starts_with("zh") {
+            return Some(Lang::Chinese);
+        }
+        if value.starts_with("en") {
+            return Some(Lang::English);
+        }
+        // Another language entirely: we only speak these two.
+        None
+    }
+
+    /// The operating system's language, for shells where no POSIX locale is set
+    /// (on Windows `LANG` is usually empty, which is why the picker used to
+    /// come up in English on a Chinese machine).
+    #[cfg(windows)]
+    fn from_os() -> Option<Lang> {
+        use windows_sys::Win32::Globalization::{
+            GetSystemDefaultLCID, GetSystemDefaultUILanguage, GetUserDefaultUILanguage,
+        };
+
+        // SAFETY: both are argument-free kernel32 calls.
+        let system_locale = unsafe { GetSystemDefaultLCID() };
+        let system_ui = unsafe { GetSystemDefaultUILanguage() };
+        let user_ui = unsafe { GetUserDefaultUILanguage() };
+        // The regional/format setting first ("系统的语言"), then the UI languages.
+        for primary in [
+            system_locale & 0x3ff,
+            u32::from(system_ui) & 0x3ff,
+            u32::from(user_ui) & 0x3ff,
+        ] {
+            match primary {
+                0x04 => return Some(Lang::Chinese),
+                0x09 => return Some(Lang::English),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    fn from_os() -> Option<Lang> {
+        None
     }
 
     fn from_name(name: &str) -> Lang {
@@ -190,6 +251,37 @@ mod tests {
         }
         assert_eq!(Lang::from_name("en_US"), Lang::English);
         assert_eq!(Lang::from_name("de"), Lang::English);
+    }
+
+    #[test]
+    fn posix_locales_map_to_the_two_languages_we_speak() {
+        for value in ["zh_CN.UTF-8", "zh_SG.utf8", "zh-Hans-CN", "ZH_TW"] {
+            assert_eq!(
+                Lang::from_locale_value(value),
+                Some(Lang::Chinese),
+                "{value}"
+            );
+        }
+        for value in ["en_US.UTF-8", "en_GB"] {
+            assert_eq!(
+                Lang::from_locale_value(value),
+                Some(Lang::English),
+                "{value}"
+            );
+        }
+        // No opinion, or a language we do not have.
+        for value in ["", "C", "C.UTF-8", "POSIX", "de_DE.UTF-8", "ru_RU"] {
+            assert_eq!(Lang::from_locale_value(value), None, "{value}");
+        }
+    }
+
+    /// On Windows the POSIX variables are usually empty, so the OS has to answer.
+    #[test]
+    fn the_operating_system_answers_when_no_locale_is_set() {
+        #[cfg(windows)]
+        assert!(Lang::from_os().is_some(), "windows always has a language");
+        #[cfg(not(windows))]
+        assert_eq!(Lang::from_os(), None);
     }
 
     #[test]

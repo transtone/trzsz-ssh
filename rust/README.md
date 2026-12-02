@@ -13,7 +13,7 @@ Rust implementation grows until it replaces them.
 | `-v` / `-V` / `--list-hosts` | done |
 | SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
 | trzsz: pty sessions run through a `TrzszFilter` (the `trzsz` crate), including the **tunnel** (`direct-tcpip`, so transfers work inside zellij / tmux); `--upload-file`, `--download-path`, `--zmodem / --dragfile / --tracelog / --osc52` wired | verified against trzsz 1.2.x on Linux, plain and tunneled |
-| host picker when no destination is given — Go `tiny` theme layout: help tips, `? SSH Alias:` search line, `alias (host)` rows with the cursor icon, `SSH Details` panel, `/` search, `?` help, `TSSH_LANG=zh` for Chinese | matches the Go list (history, groups, groups labels still missing) |
+| host picker when no destination is given — Go `tiny` theme layout: help tips, `? SSH Alias:` search line, `alias (host)` rows with the cursor icon, `SSH Details` panel with the host's own options, `/` search, `?` help, `Esc` quits | English / Chinese by system language (`TSSH_LANG=en\|zh` overrides) |
 | port forwarding: `-L`, `-R`, `-D` (SOCKS5), `-W`, `-N`, `-n`, `-g` — verified end to end against a real server | works alongside a shell session |
 | agent forwarding, X11 (`-X`/`-Y`), drag key hookup, UDP mode, tools | later |
 
