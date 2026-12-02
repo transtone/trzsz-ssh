@@ -208,6 +208,15 @@ fn host_items(config: &SshConfigFile, args: &Args) -> Vec<tssh::picker::Item> {
                 item.proxy_jump = host.proxy_jump.unwrap_or_default();
                 item.proxy_command = host.proxy_command.unwrap_or_default();
             }
+            // Everything else this host declares in its ssh_config; `RemoteCommand`
+            // has a slot of its own, the rest lands below the standard fields.
+            for (name, value) in config.extra_options(&alias) {
+                if name.eq_ignore_ascii_case("RemoteCommand") {
+                    item.remote_command = value;
+                } else {
+                    item.extras.push((name, value));
+                }
+            }
             item
         })
         .collect()

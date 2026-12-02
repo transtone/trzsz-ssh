@@ -39,7 +39,11 @@ pub struct Item {
     pub identity_file: String,
     pub proxy_jump: String,
     pub proxy_command: String,
+    pub remote_command: String,
     pub group_labels: String,
+    /// Other options this host sets in its ssh_config, already formatted and
+    /// sorted (see `SshConfigFile::extra_options`).
+    pub extras: Vec<(String, String)>,
     pub selected: bool,
 }
 
@@ -74,6 +78,9 @@ impl Item {
                 Some(self.proxy_command.clone()).filter(|value| !value.is_empty())
             }
             Field::ProxyJump => Some(self.proxy_jump.clone()).filter(|value| !value.is_empty()),
+            Field::RemoteCommand => {
+                Some(self.remote_command.clone()).filter(|value| !value.is_empty())
+            }
         }
     }
 }
@@ -90,6 +97,8 @@ pub enum Choice {
 pub enum Key {
     Confirm,
     Quit,
+    /// `Esc`: leaves search mode, otherwise quits.
+    Escape,
     Up,
     Down,
     PageUp,
@@ -127,7 +136,7 @@ impl Key {
             KeyCode::Enter => Key::Confirm,
             KeyCode::Tab => Key::Down,
             KeyCode::BackTab => Key::Up,
-            KeyCode::Esc => Key::ToggleSearch,
+            KeyCode::Esc => Key::Escape,
             KeyCode::Up => Key::Up,
             KeyCode::Down => Key::Down,
             KeyCode::Left => Key::PageUp,
@@ -246,7 +255,7 @@ impl PickerModel {
         if self.searching {
             // In search mode only the control keys act, everything else types.
             return match key {
-                Key::ToggleSearch | Key::Confirm => {
+                Key::ToggleSearch | Key::Confirm | Key::Escape => {
                     self.searching = false;
                     None
                 }
@@ -270,6 +279,7 @@ impl PickerModel {
                 None => Choice::Cancelled,
             }),
             Key::Quit => Some(Choice::Cancelled),
+            Key::Escape => Some(Choice::Cancelled),
             Key::ToggleSearch => {
                 self.searching = true;
                 None
@@ -423,21 +433,27 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
             "----------",
             theme::RESET
         ));
-        let fields: Vec<(String, String)> = Field::ALL
+        // Go's `PromptDetailItems` order first, then whatever else this host
+        // sets in its ssh_config (already sorted by the caller).
+        let mut fields: Vec<(String, String)> = Field::ALL
             .iter()
             .filter_map(|&field| {
                 item.field(field)
                     .map(|value| (format!("{}:", lang.field_name(field)), value))
             })
             .collect();
+        fields.extend(
+            item.extras
+                .iter()
+                .map(|(name, value)| (format!("{name}:"), value.clone())),
+        );
         let name_width = fields
             .iter()
             .map(|(name, _)| width_of(name))
             .max()
             .unwrap_or(0);
-        // Go aligns the two columns with tabwriter, whose padding leaves the
-        // values well clear of the names.
-        let column = name_width + 8;
+        // Two spaces of padding, like the tabwriter Go feeds the details through.
+        let column = name_width + 2;
         for (name, value) in fields {
             let pad = column.saturating_sub(width_of(&name));
             let value = truncate(&value, width.saturating_sub(column));
@@ -501,7 +517,7 @@ fn shortcut_lines(searching: bool, lang: Lang) -> Vec<String> {
     let mut lines = Vec::new();
     let actions = [
         (Action::Confirm, "Enter", ""),
-        (Action::Quit, "Ctrl+C  Ctrl+Q", "q"),
+        (Action::Quit, "Ctrl+C  Ctrl+Q  Esc", "q"),
         (Action::MovePrev, "Ctrl+K  Shift+Tab  ↑", "k"),
         (Action::MoveNext, "Ctrl+J  Tab  ↓", "j"),
         (Action::PageUp, "Ctrl+H  Ctrl+U  Ctrl+B  PageUp  ←", "h u b"),
@@ -632,9 +648,14 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
     let lang = Lang::current();
 
     // `TSSH_PICKER_DUMP=1` renders one frame and exits: no terminal needed, so
-    // the layout can be checked (and diffed) without a real one.
-    if std::env::var_os("TSSH_PICKER_DUMP").is_some() {
-        let model = PickerModel::new(items);
+    // the layout can be checked (and diffed) without a real one. Its value is
+    // how many rows to move down first, e.g. `TSSH_PICKER_DUMP=3`.
+    if let Some(value) = std::env::var_os("TSSH_PICKER_DUMP") {
+        let mut model = PickerModel::new(items);
+        let downs: usize = value.to_string_lossy().parse().unwrap_or(0);
+        for _ in 0..downs {
+            model.on_key(Key::Down);
+        }
         let size = terminal::size().unwrap_or((100, 30));
         for line in render(&model, lang, size) {
             println!("{line}");
@@ -733,7 +754,7 @@ mod tests {
         let frame = plain(&render(&model, Lang::English, (100, 30)));
         assert_eq!(
             frame[0],
-            "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help"
+            "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help, Esc to quit"
         );
         assert_eq!(frame[1], "? SSH Alias:");
         assert!(
@@ -831,6 +852,45 @@ mod tests {
         );
         let mut model = PickerModel::new(items());
         assert_eq!(model.on_key(Key::Quit), Some(Choice::Cancelled));
+    }
+
+    /// Esc quits, but leaves search mode first (one key, one meaning).
+    #[test]
+    fn escape_leaves_search_then_quits() {
+        let mut model = PickerModel::new(items());
+        model.on_key(Key::ToggleSearch);
+        assert!(model.searching());
+        assert_eq!(model.on_key(Key::Escape), None);
+        assert!(!model.searching());
+        assert_eq!(model.on_key(Key::Escape), Some(Choice::Cancelled));
+    }
+
+    /// The panel shows Go's fields first, then whatever else the host sets.
+    #[test]
+    fn extra_options_are_listed_after_the_standard_ones() {
+        let mut item = Item::new("web");
+        item.host = "10.0.0.1".into();
+        item.extras = vec![
+            ("Compression".to_string(), "yes".to_string()),
+            ("ServerAliveInterval".to_string(), "30".to_string()),
+        ];
+        let model = PickerModel::new(vec![item]);
+        let frame = plain(&render(&model, Lang::English, (100, 40)));
+        let details: Vec<&String> = frame.iter().filter(|line| line.contains(":")).collect();
+        let port_at = details
+            .iter()
+            .position(|line| line.starts_with("Port:"))
+            .expect("port");
+        let compression_at = details
+            .iter()
+            .position(|line| line.starts_with("Compression:"))
+            .expect("compression");
+        assert!(port_at < compression_at, "{details:?}");
+        assert!(
+            details
+                .iter()
+                .any(|line| line.starts_with("ServerAliveInterval:"))
+        );
     }
 
     #[test]

@@ -93,6 +93,57 @@ impl SshConfigFile {
         self.config.query(alias)
     }
 
+    /// The options this host sets beyond the handful the picker always shows:
+    /// whatever `ssh_config` carries for it, formatted `Name: value` and sorted.
+    ///
+    /// Only what the host actually declares shows up, so two hosts look
+    /// different — that is the point.
+    pub fn extra_options(&self, alias: &str) -> Vec<(String, String)> {
+        let params = self.query(alias);
+        let mut extras: Vec<(String, String)> = Vec::new();
+        let mut push = |name: &str, value: Option<String>| {
+            if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
+                extras.push((name.to_string(), value));
+            }
+        };
+        push("BindAddress", params.bind_address.clone());
+        push("BindInterface", params.bind_interface.clone());
+        push(
+            "CertificateFile",
+            params
+                .certificate_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+        );
+        push("Compression", params.compression.map(yes_no));
+        push(
+            "ConnectionAttempts",
+            params.connection_attempts.map(|value| value.to_string()),
+        );
+        push("ConnectTimeout", params.connect_timeout.map(seconds));
+        push(
+            "PubkeyAuthentication",
+            params.pubkey_authentication.map(yes_no),
+        );
+        push(
+            "ServerAliveInterval",
+            params.server_alive_interval.map(seconds),
+        );
+        push("TcpKeepAlive", params.tcp_keep_alive.map(yes_no));
+        // Options `ssh2-config` does not model (`RemoteCommand`, `SetEnv`, extra
+        // `LocalForward` lines, ...) are kept as their tokenized words.
+        for (key, words) in &params.unsupported_fields {
+            let name = camel_case(key);
+            if name.eq_ignore_ascii_case("ProxyCommand") || name.eq_ignore_ascii_case("ProxyJump") {
+                continue;
+            }
+            push(&name, Some(words.join(" ")));
+        }
+        extras.sort_by(|a, b| a.0.cmp(&b.0));
+        extras.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+        extras
+    }
+
     /// Resolves `destination` (alias or `[user@]host[:port]`) with the CLI
     /// overrides applied: `-o` first, then the dedicated flags, then the
     /// remaining config values and finally the built-in defaults.
@@ -234,6 +285,72 @@ fn current_user() -> Option<String> {
         .or_else(|_| std::env::var("USERNAME"))
         .ok()
         .filter(|user| !user.is_empty())
+}
+
+/// `yes` / `no`, the way ssh writes booleans.
+fn yes_no(value: bool) -> String {
+    if value { "yes" } else { "no" }.to_string()
+}
+
+/// A duration as whole seconds, e.g. `ServerAliveInterval 60`.
+fn seconds(value: std::time::Duration) -> String {
+    value.as_secs().to_string()
+}
+
+/// `serveraliveinterval` -> `ServerAliveInterval`, for the keys `ssh2-config`
+/// keeps as raw words.
+fn camel_case(key: &str) -> String {
+    // `ssh_config` spells these with inner capitals the key itself has lost.
+    const SPELLINGS: [(&str, &str); 32] = [
+        ("addressfamily", "AddressFamily"),
+        ("addkeystoagent", "AddKeysToAgent"),
+        ("canonicaldomains", "CanonicalDomains"),
+        ("canonicalizehostname", "CanonicalizeHostname"),
+        (
+            "challengeresponseauthentication",
+            "ChallengeResponseAuthentication",
+        ),
+        ("dynamicforward", "DynamicForward"),
+        ("forwardagent", "ForwardAgent"),
+        ("forwardx11", "ForwardX11"),
+        ("forwardx11timeout", "ForwardX11Timeout"),
+        ("forwardx11trusted", "ForwardX11Trusted"),
+        ("globalknownhostsfile", "GlobalKnownHostsFile"),
+        ("hostbasedauthentication", "HostbasedAuthentication"),
+        ("hostkeyalias", "HostKeyAlias"),
+        ("identitiesonly", "IdentitiesOnly"),
+        (
+            "kbdinteractiveauthentication",
+            "KbdInteractiveAuthentication",
+        ),
+        ("localcommand", "LocalCommand"),
+        ("localforward", "LocalForward"),
+        ("loglevel", "LogLevel"),
+        ("permitlocalcommand", "PermitLocalCommand"),
+        ("preferredauthentications", "PreferredAuthentications"),
+        ("proxycommand", "ProxyCommand"),
+        ("proxyjump", "ProxyJump"),
+        ("remoteforward", "RemoteForward"),
+        ("remotecommand", "RemoteCommand"),
+        ("requesttty", "RequestTTY"),
+        ("sendenv", "SendEnv"),
+        ("serveralivecountmax", "ServerAliveCountMax"),
+        ("setenv", "SetEnv"),
+        ("stricthostkeychecking", "StrictHostKeyChecking"),
+        ("userknownhostsfile", "UserKnownHostsFile"),
+        ("xauthlocation", "XAuthLocation"),
+        ("escapechar", "EscapeChar"),
+    ];
+    let lower = key.to_lowercase().replace(['_', '-', ' '], "");
+    if let Some((_, spelling)) = SPELLINGS.iter().find(|(name, _)| *name == lower) {
+        return (*spelling).to_string();
+    }
+    // Unknown key: capitalise the first letter and keep the rest.
+    let mut chars = key.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
 }
 
 /// Expands a leading `~/` in an identity file path.

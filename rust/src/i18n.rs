@@ -59,8 +59,10 @@ impl Lang {
     /// `Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help`
     pub fn help_tips(self) -> &'static str {
         match self {
-            Lang::English => "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help",
-            Lang::Chinese => "使用 ← ↓ ↑ → h j k l 导航，/ 切换搜索，? 切换帮助",
+            Lang::English => {
+                "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help, Esc to quit"
+            }
+            Lang::Chinese => "使用 ← ↓ ↑ → h j k l 导航，/ 切换搜索，? 切换帮助，Esc 退出",
         }
     }
 
@@ -89,6 +91,7 @@ impl Lang {
             (Lang::English, Field::User) => "User",
             (Lang::English, Field::IdentityFile) => "IdentityFile",
             (Lang::English, Field::ProxyJump) => "ProxyJump",
+            (Lang::English, Field::RemoteCommand) => "RemoteCommand",
             (Lang::English, Field::ProxyCommand) => "ProxyCommand",
             (Lang::English, Field::GroupLabels) => "GroupLabels",
             (Lang::Chinese, Field::Alias) => "别名",
@@ -97,6 +100,7 @@ impl Lang {
             (Lang::Chinese, Field::User) => "用户名",
             (Lang::Chinese, Field::IdentityFile) => "私钥文件",
             (Lang::Chinese, Field::ProxyJump) => "跳板机",
+            (Lang::Chinese, Field::RemoteCommand) => "远程命令",
             (Lang::Chinese, Field::ProxyCommand) => "代理命令",
             (Lang::Chinese, Field::GroupLabels) => "分组标签",
         }
@@ -166,10 +170,11 @@ pub enum Field {
     IdentityFile,
     ProxyCommand,
     ProxyJump,
+    RemoteCommand,
 }
 
 impl Field {
-    pub const ALL: [Field; 8] = [
+    pub const ALL: [Field; 9] = [
         Field::Alias,
         Field::Host,
         Field::Port,
@@ -178,6 +183,7 @@ impl Field {
         Field::IdentityFile,
         Field::ProxyCommand,
         Field::ProxyJump,
+        Field::RemoteCommand,
     ];
 }
 
