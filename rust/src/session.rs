@@ -24,6 +24,8 @@ pub struct SessionOptions {
     pub trace_log: bool,
     /// `-n`: do not read stdin (a shell session still starts, but no keys).
     pub no_stdin: bool,
+    /// `-o EscapeChar=` / `-o ConsoleEscapeTime=`; `None` disables the console.
+    pub escape: Option<crate::escape::EscapeConfig>,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
     pub upload_files: Vec<String>,
     /// `--download-path`: where received files go.
@@ -82,28 +84,72 @@ pub async fn run(
     // `?` returns below must not leave the local terminal in raw mode.
     let _raw_guard = RawGuard::new(raw);
 
-    // Pole the terminal size; only meaningful with a pty.
+    // Terminal size: Go uses a real resize notification (SIGWINCH on Unix,
+    // `WINDOW_BUFFER_SIZE_EVENT` on Windows). Unix gets the signal; Windows
+    // keeps a light poll, because the console event would have to share the
+    // input handle with the session reader.
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     if want_pty {
-        std::thread::spawn(move || {
-            let mut last = terminal_size();
-            loop {
-                std::thread::sleep(Duration::from_millis(200));
-                let size = terminal_size();
-                if size != last {
-                    last = size;
-                    if resize_tx.send(size).is_err() {
-                        return;
+        #[cfg(unix)]
+        {
+            let tx = resize_tx.clone();
+            std::thread::spawn(move || {
+                let Ok(mut signal) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+                else {
+                    return;
+                };
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build();
+                let Ok(runtime) = runtime else { return };
+                runtime.block_on(async move {
+                    let mut last = terminal_size();
+                    while signal.recv().await.is_some() {
+                        let size = terminal_size();
+                        if size != last {
+                            last = size;
+                            if tx.send(size).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            });
+        }
+        #[cfg(not(unix))]
+        {
+            std::thread::spawn(move || {
+                let mut last = terminal_size();
+                loop {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let size = terminal_size();
+                    if size != last {
+                        last = size;
+                        if resize_tx.send(size).is_err() {
+                            return;
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     let mut channel = connection.channel;
     let handle = connection.handle;
     let mut exit_status: Option<u32> = None;
     let mut stdout = std::io::stdout();
+
+    // The `~` console can ask for a disconnect from inside the input reader:
+    // a blocking channel for the menu, a tokio one for the session loop.
+    let (escape_quit_tx, escape_quit_rx) = std::sync::mpsc::channel::<()>();
+    let (escape_quit_async_tx, mut escape_quit_async_rx) =
+        tokio::sync::mpsc::unbounded_channel::<()>();
+    std::thread::spawn(move || {
+        if escape_quit_rx.recv().is_ok() {
+            let _ = escape_quit_async_tx.send(());
+        }
+    });
 
     // The filter cannot open ssh channels itself; it asks the session loop for a
     // tunnel to a port on the server (Go `SetTunnelConnector`).
@@ -113,7 +159,12 @@ pub async fn run(
     // with trzsz: the filter owns stdin, and every request it makes travels to
     // the server through `requests`.
     let mut filter = if want_pty && options.trzsz {
-        Some(FilterPump::spawn(cols, &options, tunnel_tx)?)
+        Some(FilterPump::spawn(
+            cols,
+            &options,
+            tunnel_tx,
+            escape_quit_tx.clone(),
+        )?)
     } else {
         None
     };
@@ -153,6 +204,11 @@ pub async fn run(
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 }
+            }
+            Some(()) = escape_quit_async_rx.recv() => {
+                let _ = write!(stdout, "\r\ntssh: disconnected from the console\r\n");
+                let _ = stdout.flush();
+                break;
             }
             Some(chunk) = stdin_rx.recv() => {
                 channel
@@ -367,6 +423,7 @@ impl FilterPump {
         cols: u32,
         options: &SessionOptions,
         tunnels: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
+        escape_quit: std::sync::mpsc::Sender<()>,
     ) -> Result<Self> {
         let (inbound_tx, inbound_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
         let (requests_tx, requests_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
@@ -376,8 +433,12 @@ impl FilterPump {
         // `SetAffectedByWindows(false)` for exactly this reason.
         trzsz::proto::set_affected_by_windows(false);
 
+        let client_in: Box<dyn std::io::Read + Send> = Box::new(crate::escape::EscapeReader::new(
+            options.escape,
+            escape_quit,
+        ));
         let mut filter = TrzszFilter::new(
-            Box::new(std::io::stdin()),
+            client_in,
             Box::new(std::io::stdout()),
             Box::new(ChannelWriter::new(requests_tx)),
             Box::new(ChannelReader::new(inbound_rx)),

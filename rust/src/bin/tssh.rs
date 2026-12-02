@@ -132,6 +132,7 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 osc52: true,
                 trace_log: args.trace_log,
                 no_stdin: args.no_stdin,
+                escape: tssh::escape::EscapeConfig::from_options(&args.option),
                 ..SessionOptions::new()
             },
         )

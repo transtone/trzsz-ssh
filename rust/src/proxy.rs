@@ -33,8 +33,8 @@ pub fn expand(command: &str, host: &str, port: u16, user: &str) -> Result<(Strin
         }
     }
 
-    let mut words =
-        shlex::split(&expanded).ok_or_else(|| anyhow!("cannot parse ProxyCommand [{expanded}]"))?;
+    let mut words = crate::winargs::split_command_line(&expanded)
+        .map_err(|err| anyhow!("cannot parse ProxyCommand [{expanded}]: {err}"))?;
     if words.is_empty() {
         return Err(anyhow!("ProxyCommand is empty"));
     }
@@ -142,7 +142,12 @@ mod tests {
     fn rejects_broken_commands() {
         assert!(expand("", "h", 22, "u").is_err());
         assert!(expand("echo %", "h", 22, "u").is_err());
+        // An unclosed quote is an error for `shlex`, but Windows' rules simply
+        // keep reading to the end of the line, like `CreateProcess` does.
+        #[cfg(not(windows))]
         assert!(expand("echo 'unclosed", "h", 22, "u").is_err());
+        #[cfg(windows)]
+        assert!(expand("echo 'unclosed", "h", 22, "u").is_ok());
     }
 
     /// The child process is the transport: its stdout is our input.
