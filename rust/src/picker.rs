@@ -378,10 +378,11 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
 
     // The tips line doubles as the search line: the query is appended to it, so
     // the list does not lose a row to a separate prompt.
-    let mut tips = format!("{}{}{}", theme::FAINT, lang.help_tips(), theme::RESET);
+    // While searching the line is only the search field: the key hints are not
+    // needed then, and the blank space keeps the list where it was.
     if model.searching() {
-        tips.push_str(&format!(
-            "   {}{}{} {}{}{}",
+        lines.push(format!(
+            "{}{}{} {}{}{}▏",
             theme::BLUE,
             theme::BOLD,
             SEARCH_ICON,
@@ -389,9 +390,14 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
             theme::DEFAULT,
             model.query()
         ));
-        tips.push('▏');
+    } else {
+        lines.push(format!(
+            "{}{}{}",
+            theme::FAINT,
+            lang.help_tips(),
+            theme::RESET
+        ));
     }
-    lines.push(tips);
 
     let rows = model.page_rows();
     for &index in rows {
@@ -799,14 +805,21 @@ mod tests {
         }
         let frame = plain(&render(&model, Lang::English, (100, 30)));
         assert!(
-            frame[0].ends_with(&format!("{SEARCH_ICON} rock▏")),
-            "{:?}",
+            frame[0].starts_with(SEARCH_ICON),
+            "search line starts with the icon: {:?}",
             frame[0]
         );
+        assert!(
+            !frame[0].contains("toggles"),
+            "the key hints are hidden while searching: {:?}",
+            frame[0]
+        );
+        assert!(frame[0].ends_with(" rock▏"), "{:?}", frame[0]);
         // Leaving search hides the query and drops the filter with it.
         model.on_key(Key::Escape);
         let frame = plain(&render(&model, Lang::English, (100, 30)));
         assert!(!frame[0].contains(SEARCH_ICON), "{:?}", frame[0]);
+        assert!(frame[0].contains("toggles"), "{:?}", frame[0]);
         assert!(frame[1].contains("office"), "{:?}", frame[1]);
     }
 
