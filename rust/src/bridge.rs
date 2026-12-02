@@ -53,6 +53,15 @@ impl ChannelWriter {
 
 impl Write for ChannelWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Everything the client sends to the server passes through here — keys
+        // and protocol frames alike, so a rewritten keystroke is visible.
+        if std::env::var("TRZSZ_DEBUG").is_ok() {
+            eprintln!(
+                "[tssh] -> {} bytes: {:?}",
+                buf.len(),
+                String::from_utf8_lossy(buf)
+            );
+        }
         self.0.send(buf.to_vec()).map(|()| buf.len()).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the channel is closed")
         })
