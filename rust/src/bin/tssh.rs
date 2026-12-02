@@ -33,31 +33,13 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> anyhow::Result<i32> {
-    let config = SshConfigFile::load(args.config_file.as_deref())?;
-
     if args.list_hosts {
+        let config = SshConfigFile::load(args.config_file.as_deref())?;
         for host in config.host_names() {
             println!("{host}");
         }
         return Ok(0);
     }
-
-    let destination = match args.destination.clone() {
-        Some(destination) => destination,
-        None => {
-            // No destination: show the picker, like tssh does. It needs a real
-            // terminal on both ends.
-            use std::io::IsTerminal;
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                anyhow::bail!("no destination given (try `tssh --help`)");
-            }
-            let hosts = config.host_names();
-            match tssh::picker::pick(hosts)? {
-                tssh::picker::Choice::Host(host) => host,
-                tssh::picker::Choice::Cancelled => return Ok(0),
-            }
-        }
-    };
 
     let unimplemented = args.unimplemented_flags();
     if !unimplemented.is_empty() {
@@ -67,7 +49,38 @@ fn run(args: Args) -> anyhow::Result<i32> {
         );
     }
 
-    let host = config.resolve(&destination, &args)?;
+    // Without a destination tssh shows the host list and, like Go's, comes back
+    // to it after every session until the list is cancelled.
+    let picking = args.destination.is_none();
+    if picking {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            anyhow::bail!("no destination given (try `tssh --help`)");
+        }
+    }
+
+    loop {
+        // Reload every round: hosts may have been edited while a session ran.
+        let config = SshConfigFile::load(args.config_file.as_deref())?;
+        let destination = match args.destination.clone() {
+            Some(destination) => destination,
+            None => match tssh::picker::pick(config.host_names())? {
+                tssh::picker::Choice::Host(host) => host,
+                tssh::picker::Choice::Cancelled => return Ok(0),
+            },
+        };
+
+        let code = run_session(&config, &destination, &args)?;
+        if !picking {
+            return Ok(code);
+        }
+        // Back to the list for the next session.
+    }
+}
+
+/// One connection: resolve, authenticate, run the session, return its code.
+fn run_session(config: &SshConfigFile, destination: &str, args: &Args) -> anyhow::Result<i32> {
+    let host = config.resolve(destination, args)?;
     if args.debug {
         eprintln!("tssh: resolved {}", host.target());
         eprintln!("tssh: identity files {:?}", host.identity_files);
@@ -79,32 +92,28 @@ fn run(args: Args) -> anyhow::Result<i32> {
         }
     }
 
-    let policy = host_key_policy(&args);
+    let policy = host_key_policy(args);
     let options = ConnectOptions::from_resolved(&host, policy);
-    let command = command_line(&args);
+    let command = command_line(args);
+    let session_options = SessionOptions {
+        force_tty: args.force_tty,
+        disable_tty: args.disable_tty,
+        upload_files: args.upload_file.clone(),
+        download_path: args.download_path.clone(),
+        zmodem: args.zmodem,
+        // Go enables drag-and-drop uploads by default.
+        drag_file: true,
+        osc52: true,
+        trace_log: args.trace_log,
+        ..SessionOptions::new()
+    };
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let connection = SshConnection::open(&options, &config, args.debug).await?;
-        session::run(
-            connection,
-            command,
-            SessionOptions {
-                force_tty: args.force_tty,
-                disable_tty: args.disable_tty,
-                upload_files: args.upload_file.clone(),
-                download_path: args.download_path.clone(),
-                zmodem: args.zmodem,
-                // Go enables drag-and-drop uploads by default.
-                drag_file: true,
-                osc52: true,
-                trace_log: args.trace_log,
-                ..SessionOptions::new()
-            },
-        )
-        .await
+        let connection = SshConnection::open(&options, config, args.debug).await?;
+        session::run(connection, command, session_options).await
     })
 }
 
