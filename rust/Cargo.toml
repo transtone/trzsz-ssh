@@ -22,4 +22,4 @@ russh-keys = "0.45"
 shlex = "2.0"
 ssh2-config = "0.5"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync", "process"] }
-trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.10" }
+trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.11" }
