@@ -14,7 +14,8 @@ Rust implementation grows until it replaces them.
 | SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
 | trzsz: pty sessions run through a `TrzszFilter` (the `trzsz` crate), including the **tunnel** (`direct-tcpip`, so transfers work inside zellij / tmux); `--upload-file`, `--download-path`, `--zmodem / --dragfile / --tracelog / --osc52` wired | verified against trzsz 1.2.x on Linux, plain and tunneled |
 | host picker when no destination is given — Go `tiny` theme layout: help tips, `? SSH Alias:` search line, `alias (host)` rows with the cursor icon, `SSH Details` panel, `/` search, `?` help, `TSSH_LANG=zh` for Chinese | matches the Go list (history, groups, groups labels still missing) |
-| agent forwarding, drag key hookup, port forwards, UDP mode, tools | later |
+| port forwarding: `-L`, `-R`, `-D` (SOCKS5), `-W`, `-N`, `-n`, `-g` — verified end to end against a real server | works alongside a shell session |
+| agent forwarding, X11 (`-X`/`-Y`), drag key hookup, UDP mode, tools | later |
 
 `tssh <destination>` connects and runs a shell (or the given command), with
 agent / key / password authentication. Passphrase and password prompts are

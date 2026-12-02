@@ -74,10 +74,39 @@ pub struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    /// Targets for the `-R` forwards, keyed by what the server bound.
+    remote_forwards: Arc<crate::forward::RemoteForwards>,
 }
 
 impl client::Handler for ClientHandler {
     type Error = anyhow::Error;
+
+    /// A connection arrived on a remote forward: dial the local target and pump.
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        let port = u16::try_from(connected_port).unwrap_or(0);
+        let Some((host, host_port)) = self.remote_forwards.lookup(connected_address, port) else {
+            eprintln!("tssh: no forward for the server's {connected_address}:{connected_port}");
+            let _ = channel.close().await;
+            return Ok(());
+        };
+        tokio::spawn(async move {
+            match tokio::net::TcpStream::connect((host.as_str(), host_port)).await {
+                Ok(socket) => crate::forward::pump(channel, socket).await,
+                Err(err) => {
+                    eprintln!("tssh: remote forward cannot reach {host}:{host_port}: {err}");
+                }
+            }
+        });
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -112,7 +141,8 @@ impl client::Handler for ClientHandler {
 
 /// A connected, authenticated client with an open session channel.
 pub struct SshConnection {
-    pub handle: Handle<ClientHandler>,
+    /// Shared with the forwarding tasks; russh's handle is not cloneable.
+    pub handle: Arc<Handle<ClientHandler>>,
     pub channel: russh::Channel<Msg>,
     /// Jump hosts stay alive for as long as the session does: the target's
     /// transport runs inside their channels.
@@ -129,6 +159,8 @@ impl SshConnection {
         options: &ConnectOptions,
         config_file: &crate::config::SshConfigFile,
         verbose: bool,
+        remote_binds: &[(String, u16)],
+        remote_forwards: &Arc<crate::forward::RemoteForwards>,
     ) -> Result<Self> {
         let jumps = jump_targets(options, config_file)?;
 
@@ -156,7 +188,8 @@ impl SshConnection {
         chain.push(options.clone());
         let first = chain.remove(0);
 
-        let mut current = Some(connect_first(&client_config, &first, verbose).await?);
+        let mut current =
+            Some(connect_first(&client_config, &first, verbose, remote_forwards).await?);
         if let Some(handle) = current.as_mut() {
             authenticate(handle, &first, verbose).await?;
         }
@@ -178,7 +211,7 @@ impl SshConnection {
             let mut next = client::connect_stream(
                 Arc::clone(&client_config),
                 channel.into_stream(),
-                handler_for(target),
+                handler_for(target, remote_forwards),
             )
             .await
             .with_context(|| format!("handshake with {}", target_of(target)))?;
@@ -190,14 +223,26 @@ impl SshConnection {
             current = Some(next);
         }
 
-        let handle = current.expect("current connection");
+        let mut handle = current.expect("current connection");
+
+        // Remote forwards must be registered while this handle is still ours to
+        // borrow mutably; afterwards it is shared with the forwarding tasks.
+        for (address, port) in remote_binds {
+            let bound = handle
+                .tcpip_forward(address.clone(), u32::from(*port))
+                .await
+                .with_context(|| format!("the server refused to listen on {address}:{port}"))?;
+            if verbose {
+                eprintln!("tssh: remote {address}:{bound} accepted");
+            }
+        }
 
         let channel = handle
             .channel_open_session()
             .await
             .context("open session")?;
         Ok(Self {
-            handle,
+            handle: Arc::new(handle),
             channel,
             _jumps: handles,
         })
@@ -208,11 +253,15 @@ fn target_of(options: &ConnectOptions) -> String {
     format!("{}:{}", options.host, options.port)
 }
 
-fn handler_for(target: &ConnectOptions) -> ClientHandler {
+fn handler_for(
+    target: &ConnectOptions,
+    remote_forwards: &Arc<crate::forward::RemoteForwards>,
+) -> ClientHandler {
     ClientHandler {
         host: target.host.clone(),
         port: target.port,
         policy: target.host_key_policy,
+        remote_forwards: Arc::clone(remote_forwards),
     }
 }
 
@@ -221,6 +270,7 @@ async fn connect_first(
     config: &Arc<client::Config>,
     target: &ConnectOptions,
     verbose: bool,
+    remote_forwards: &Arc<crate::forward::RemoteForwards>,
 ) -> Result<Handle<ClientHandler>> {
     if let Some(command) = &target.proxy_command {
         if verbose {
@@ -229,15 +279,19 @@ async fn connect_first(
         let stream =
             crate::proxy::ProxyStream::spawn(command, &target.host, target.port, &target.user)
                 .await?;
-        return client::connect_stream(Arc::clone(config), stream, handler_for(target))
-            .await
-            .with_context(|| format!("handshake through ProxyCommand with {}", target_of(target)));
+        return client::connect_stream(
+            Arc::clone(config),
+            stream,
+            handler_for(target, remote_forwards),
+        )
+        .await
+        .with_context(|| format!("handshake through ProxyCommand with {}", target_of(target)));
     }
 
     client::connect(
         Arc::clone(config),
         (target.host.as_str(), target.port),
-        handler_for(target),
+        handler_for(target, remote_forwards),
     )
     .await
     .with_context(|| format!("connect to {}", target_of(target)))

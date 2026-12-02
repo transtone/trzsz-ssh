@@ -22,6 +22,8 @@ pub struct SessionOptions {
     pub drag_file: bool,
     pub osc52: bool,
     pub trace_log: bool,
+    /// `-n`: do not read stdin (a shell session still starts, but no keys).
+    pub no_stdin: bool,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
     pub upload_files: Vec<String>,
     /// `--download-path`: where received files go.

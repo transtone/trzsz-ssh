@@ -274,14 +274,8 @@ impl Args {
         check(self.gateway, "-g");
         check(self.background, "-f");
         check(self.subsystem, "-s");
-        check(self.no_command, "-N");
-        check(self.no_stdin, "-n");
         check(self.cipher_spec.is_some(), "-c");
         check(self.proxy_jump.is_some(), "-J/ProxyJump");
-        check(self.stdio_forward.is_some(), "-W");
-        check(!self.dynamic_forward.is_empty(), "-D");
-        check(!self.local_forward.is_empty(), "-L");
-        check(!self.remote_forward.is_empty(), "-R");
         check(self.x11_forward || self.x11_trusted, "-X/-Y");
         check(self.control_master, "-M");
         check(self.control_path.is_some(), "-S");
@@ -356,9 +350,12 @@ mod tests {
 
     #[test]
     fn reports_unimplemented_flags() {
+        // -L/-R/-D/-W/-N are implemented now; -X still is not.
+        let args = Args::parse_from(["tssh", "-X", "web01"]);
+        assert_eq!(args.unimplemented_flags(), vec!["-X/-Y"]);
         let args = Args::parse_from(["tssh", "-L", "8080:localhost:80", "web01"]);
-        assert_eq!(args.unimplemented_flags(), vec!["-L"]);
-        let args = Args::parse_from(["tssh", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "-N", "-D", "1080", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
     }
 }

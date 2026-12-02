@@ -2775,6 +2775,7 @@ dependencies = [
  "clap",
  "crossbeam-channel",
  "crossterm",
+ "ctrlc",
  "dirs",
  "rpassword",
  "russh",
