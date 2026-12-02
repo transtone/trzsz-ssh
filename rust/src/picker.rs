@@ -369,31 +369,20 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
         return lines;
     }
 
-    lines.push(format!(
-        "{}{}{}",
-        theme::FAINT,
-        lang.help_tips(),
-        theme::RESET
-    ));
-
-    let mut label = format!(
-        "{}{}? {}{}{}:{}",
-        theme::BLUE,
-        theme::BOLD,
-        theme::RESET,
-        theme::DEFAULT,
-        lang.alias_label(),
-        theme::RESET
-    );
-    if model.searching() {
-        label.push(' ');
-        label.push_str(model.query());
-        label.push('▏');
-    } else if !model.query().is_empty() {
-        label.push(' ');
-        label.push_str(model.query());
+    // The tips line doubles as the search line: the query is appended to it, so
+    // the list does not lose a row to a separate prompt.
+    let mut tips = format!("{}{}{}", theme::FAINT, lang.help_tips(), theme::RESET);
+    if model.searching() || !model.query().is_empty() {
+        tips.push_str(&format!(
+            "   {}{}/ {}{}{}",
+            theme::BLUE,
+            theme::BOLD,
+            model.query(),
+            if model.searching() { "▏" } else { "" },
+            theme::RESET
+        ));
     }
-    lines.push(label);
+    lines.push(tips);
 
     let rows = model.page_rows();
     for &index in rows {
@@ -764,18 +753,40 @@ mod tests {
             frame[0],
             "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help, Esc to quit"
         );
-        assert_eq!(frame[1], "? SSH Alias:");
+        // No separate prompt line: the rows start right below the tips.
         assert!(
-            frame[2].contains("office (192.168.13.101)"),
+            frame[1].contains("office (192.168.13.101)"),
             "{:?}",
-            frame[2]
+            frame[1]
         );
-        assert!(frame[3].contains("github.com (ssh.github.com)"));
+        assert!(frame[2].contains("github.com (ssh.github.com)"));
         let details_at = frame
             .iter()
             .position(|line| line.contains("SSH Details"))
             .expect("details title");
         assert!(frame[details_at + 1].starts_with("Alias:"), "{frame:?}");
+    }
+
+    /// The query shares the tips line, and shows a caret while editing.
+    #[test]
+    fn the_query_sits_on_the_tips_line() {
+        let mut model = PickerModel::new(items());
+        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        assert!(
+            !frame[0].contains("   / "),
+            "no query yet, so no search segment: {:?}",
+            frame[0]
+        );
+        model.on_key(Key::ToggleSearch);
+        for ch in "rock".chars() {
+            model.on_key(Key::Char(ch));
+        }
+        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        assert!(frame[0].ends_with("/ rock▏"), "{:?}", frame[0]);
+        // Leaving search keeps the query, without the caret.
+        model.on_key(Key::Escape);
+        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        assert!(frame[0].ends_with("/ rock"), "{:?}", frame[0]);
     }
 
     #[test]
@@ -794,8 +805,8 @@ mod tests {
     fn the_selected_row_carries_the_cursor_icon_and_the_others_do_not() {
         let model = PickerModel::new(items());
         let frame = render(&model, Lang::English, (100, 30));
-        assert!(frame[2].contains(CURSOR_ICON), "first row is selected");
-        assert!(!frame[3].contains(CURSOR_ICON));
+        assert!(frame[1].contains(CURSOR_ICON), "first row is selected");
+        assert!(!frame[2].contains(CURSOR_ICON));
     }
 
     #[test]
@@ -803,7 +814,7 @@ mod tests {
         let mut model = PickerModel::new(items());
         model.on_key(Key::Down);
         let frame = plain(&render(&model, Lang::English, (100, 30)));
-        assert!(frame[3].contains("github.com"));
+        assert!(frame[2].contains("github.com"));
         let details = frame.join("\n");
         assert!(details.contains("ssh.github.com"), "{details}");
         assert!(details.contains("443"), "{details}");
@@ -943,7 +954,6 @@ mod tests {
         let model = PickerModel::new(items());
         let frame = plain(&render(&model, Lang::Chinese, (100, 30)));
         assert!(frame[0].contains("导航"), "{frame:?}");
-        assert_eq!(frame[1], "? 服务器别名:");
         assert!(frame.join("\n").contains("服务器详情"));
         assert!(frame.join("\n").contains("别名:"));
     }

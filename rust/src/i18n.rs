@@ -127,14 +127,6 @@ impl Lang {
         }
     }
 
-    /// The search prompt label (Go `SSH Alias`).
-    pub fn alias_label(self) -> &'static str {
-        match self {
-            Lang::English => "SSH Alias",
-            Lang::Chinese => "服务器别名",
-        }
-    }
-
     /// The details panel title.
     pub fn details_title(self) -> &'static str {
         match self {
