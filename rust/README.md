@@ -13,7 +13,7 @@ Rust implementation grows until it replaces them.
 | `-v` / `-V` / `--list-hosts` | done |
 | SSH transport: connect, known_hosts (`yes` / `accept-new` / `no`), key + agent + password auth, exec and shell, pty, resize | done (verified by `tssh -T git@github.com`) |
 | trzsz: pty sessions run through a `TrzszFilter` (the `trzsz` crate), including the **tunnel** (`direct-tcpip`, so transfers work inside zellij / tmux); `--upload-file`, `--download-path`, `--zmodem / --dragfile / --tracelog / --osc52` wired | verified against trzsz 1.2.x on Linux, plain and tunneled |
-| host picker when no destination is given (`ratatui`: type to filter, `Up`/`Down`, `Enter`, `Esc`) | minimal (history, groups, themes still missing) |
+| host picker when no destination is given — Go `tiny` theme layout: help tips, `? SSH Alias:` search line, `alias (host)` rows with the cursor icon, `SSH Details` panel, `/` search, `?` help, `TSSH_LANG=zh` for Chinese | matches the Go list (history, groups, groups labels still missing) |
 | agent forwarding, drag key hookup, port forwards, UDP mode, tools | later |
 
 `tssh <destination>` connects and runs a shell (or the given command), with

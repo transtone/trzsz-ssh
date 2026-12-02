@@ -2783,6 +2783,7 @@ dependencies = [
  "ssh2-config",
  "tokio",
  "trzsz",
+ "unicode-width",
 ]
 
 [[package]]

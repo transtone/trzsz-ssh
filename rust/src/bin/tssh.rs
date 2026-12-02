@@ -46,13 +46,14 @@ fn run(args: Args) -> anyhow::Result<i32> {
         Some(destination) => destination,
         None => {
             // No destination: show the picker, like tssh does. It needs a real
-            // terminal on both ends.
+            // terminal on both ends, unless a frame is being dumped on purpose.
             use std::io::IsTerminal;
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            let dumping = std::env::var_os("TSSH_PICKER_DUMP").is_some();
+            if !dumping && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()) {
                 anyhow::bail!("no destination given (try `tssh --help`)");
             }
-            let hosts = config.host_names();
-            match tssh::picker::pick(hosts)? {
+            let items = host_items(&config, &args);
+            match tssh::picker::pick(items)? {
                 tssh::picker::Choice::Host(host) => host,
                 tssh::picker::Choice::Cancelled => return Ok(0),
             }
@@ -133,4 +134,30 @@ fn host_key_policy(args: &Args) -> HostKeyPolicy {
         }
     }
     HostKeyPolicy::AcceptNew
+}
+
+/// The picker rows: every `Host` with the details the panel shows.
+fn host_items(config: &SshConfigFile, args: &Args) -> Vec<tssh::picker::Item> {
+    config
+        .host_names()
+        .into_iter()
+        .map(|alias| {
+            let mut item = tssh::picker::Item::new(alias.clone());
+            // `resolve` never fails for a plain alias: it falls back to the
+            // alias itself, port 22 and the current user.
+            if let Ok(host) = config.resolve(&alias, args) {
+                item.host = host.host_name;
+                item.port = host.port;
+                item.user = host.user;
+                item.identity_file = host
+                    .identity_files
+                    .first()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                item.proxy_jump = host.proxy_jump.unwrap_or_default();
+                item.proxy_command = host.proxy_command.unwrap_or_default();
+            }
+            item
+        })
+        .collect()
 }
