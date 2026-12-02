@@ -232,11 +232,6 @@ impl PickerModel {
     }
 
     /// 1-based page number and page count, for the indicator.
-    pub fn page(&self) -> (usize, usize) {
-        let pages = self.matches.len().div_ceil(PAGE_SIZE).max(1);
-        (self.selected / PAGE_SIZE + 1, pages)
-    }
-
     pub fn item(&self, index: usize) -> &Item {
         &self.items[index]
     }
@@ -410,16 +405,7 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
         lines.push(format!(
             "{}{}{}",
             theme::FAINT,
-            lang.match_count(0, model.total()),
-            theme::RESET
-        ));
-    } else {
-        let (page, pages) = model.page();
-        lines.push(format!(
-            "{}{}  {}{}",
-            theme::FAINT,
-            lang.match_count(model.matched(), model.total()),
-            lang.page_indicator(page, pages),
+            lang.no_match(),
             theme::RESET
         ));
     }
@@ -610,18 +596,40 @@ struct Screen {
     dirty: bool,
 }
 
+/// How the terminal moves for one frame: back up over the previous frame, write
+/// the new lines, wipe any rows the previous frame used and this one does not,
+/// then park the cursor on the last new row.
+///
+/// Pure so it can be asserted without a terminal — the trailing wipe is exactly
+/// what used to leave a previous host's details on screen when the panel shrank.
+fn frame_output(previous: usize, lines: &[String]) -> String {
+    let mut out = String::new();
+    // Back to the first row of the previous frame (we sit on its last row).
+    out.push('\r');
+    if previous > 1 {
+        out.push_str(&format!("\x1b[{}A", previous - 1));
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str("\x1b[2K");
+        out.push_str(line);
+    }
+    let stale = previous.saturating_sub(lines.len());
+    for _ in 0..stale {
+        out.push_str("\r\n\x1b[2K");
+    }
+    if stale > 0 {
+        out.push_str(&format!("\r\x1b[{stale}A"));
+    }
+    out
+}
+
 impl Screen {
     fn draw(&mut self, lines: &[String]) -> std::io::Result<()> {
         let mut out = std::io::stdout();
-        if self.drawn > 1 {
-            write!(out, "\r\x1b[{}A", self.drawn - 1)?;
-        }
-        for (index, line) in lines.iter().enumerate() {
-            write!(out, "\r\x1b[2K{line}")?;
-            if index + 1 < lines.len() {
-                writeln!(out)?;
-            }
-        }
+        out.write_all(frame_output(self.drawn, lines).as_bytes())?;
         out.flush()?;
         self.drawn = lines.len();
         self.dirty = false;
@@ -833,13 +841,39 @@ mod tests {
     fn pages_hold_ten_rows() {
         let items: Vec<Item> = (0..25).map(|i| Item::new(format!("host{i}"))).collect();
         let mut model = PickerModel::new(items);
-        assert_eq!(model.page(), (1, 3));
+        assert_eq!(model.page_rows().len(), PAGE_SIZE);
+        assert_eq!(model.page_rows()[0], 0);
         model.on_key(Key::PageDown);
-        assert_eq!(model.page(), (2, 3));
+        assert_eq!(model.page_rows()[0], PAGE_SIZE);
         model.on_key(Key::End);
-        assert_eq!(model.page(), (3, 3));
+        // The last page holds the remaining five rows.
+        assert_eq!(model.page_rows().len(), 5);
+        assert_eq!(model.selected_index(), 24);
         model.on_key(Key::Home);
-        assert_eq!(model.page(), (1, 3));
+        assert_eq!(model.page_rows()[0], 0);
+    }
+
+    /// Moving from a host with extra options to one without must wipe the
+    /// rows the longer panel used — that is the ghost this once left behind.
+    #[test]
+    fn a_shrinking_frame_wipes_the_rows_it_no_longer_uses() {
+        let tall: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
+        let short: Vec<String> = (0..4).map(|i| format!("line {i}")).collect();
+        let output = frame_output(tall.len(), &short);
+        // Three separators between the four new rows, plus two wiped rows.
+        assert_eq!(output.matches("\r\n\x1b[2K").count(), 5, "{output:?}");
+        // Back up over the two it cleared, so the cursor sits on the last row.
+        assert!(output.ends_with("\r\x1b[2A"), "{output:?}");
+    }
+
+    #[test]
+    fn a_growing_frame_starts_at_the_first_row_of_the_old_one() {
+        let short: Vec<String> = (0..4).map(|i| format!("line {i}")).collect();
+        let tall: Vec<String> = (0..6).map(|i| format!("line {i}")).collect();
+        let output = frame_output(short.len(), &tall);
+        assert!(output.starts_with("\r\x1b[3A"), "{output:?}");
+        assert!(!output.contains("\r\x1b[2A\r\x1b[2K"), "{output:?}");
+        assert_eq!(output.matches("\x1b[2K").count(), 6, "{output:?}");
     }
 
     #[test]

@@ -142,19 +142,11 @@ impl Lang {
         }
     }
 
-    /// `(3/9)` page indicator.
-    pub fn page_indicator(self, page: usize, total: usize) -> String {
+    /// Shown when the query matches nothing.
+    pub fn no_match(self) -> &'static str {
         match self {
-            Lang::English => format!("({page}/{total})"),
-            Lang::Chinese => format!("(第 {page} / {total} 页)"),
-        }
-    }
-
-    /// How many hosts matched the query.
-    pub fn match_count(self, matched: usize, total: usize) -> String {
-        match self {
-            Lang::English => format!("({matched} of {total})"),
-            Lang::Chinese => format!("(共 {total} 台，匹配 {matched} 台)"),
+            Lang::English => "no matching host",
+            Lang::Chinese => "没有匹配的主机",
         }
     }
 }
@@ -229,8 +221,8 @@ mod tests {
     }
 
     #[test]
-    fn the_page_indicator_says_the_numbers() {
-        assert_eq!(Lang::English.page_indicator(2, 9), "(2/9)");
-        assert!(Lang::Chinese.page_indicator(2, 9).contains("2"));
+    fn the_no_match_line_exists_in_both_languages() {
+        assert!(!Lang::English.no_match().is_empty());
+        assert!(!Lang::Chinese.no_match().is_empty());
     }
 }
