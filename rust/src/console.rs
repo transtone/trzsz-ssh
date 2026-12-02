@@ -1,10 +1,120 @@
 //! Console details crossterm does not manage for us.
 //!
-//! `enable_raw_mode` clears `LINE_INPUT` / `ECHO_INPUT` / `PROCESSED_INPUT`, but
-//! it leaves the console in "legacy byte" mode: `VK_BACK` arrives as `0x08`
-//! instead of the VT `0x7f` (DEL), and the arrow keys arrive as scan codes.
-//! Inside a multiplexer `0x08` is `Ctrl-h` — zellij reads that as its MOVE key —
-//! so the session turns `ENABLE_VIRTUAL_TERMINAL_INPUT` on and restores it after.
+//! Go `tssh` calls `setupVirtualTerminal` once at startup (`term_windows.go`):
+//!
+//! * input handle: `ENABLE_VIRTUAL_TERMINAL_INPUT`,
+//! * output handle: `ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN`,
+//! * console input and output code pages set to UTF-8,
+//!
+//! each with a restore hook on exit. `term.MakeRaw` (which clears
+//! `LINE_INPUT` / `ECHO_INPUT` / `PROCESSED_INPUT`) only comes after that — the
+//! VT bits are what make a key a key: with them off the console reports the
+//! legacy bytes, so `VK_BACK` arrives as `0x08` (a multiplexer reads that as
+//! `Ctrl-h`) and the arrows arrive as scan codes.
+//!
+//! The one place the port deviates: the VT *input* bit is switched per mode
+//! rather than left on for the whole process. Go's picker (`promptui` over
+//! `readline`) consumes VT bytes, this one reads console events through
+//! crossterm, and those two want the bit set differently.
+
+/// Applies the process-wide console setup and restores it when dropped.
+pub struct ConsoleSetup {
+    #[cfg(windows)]
+    saved: WindowsSaved,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WindowsSaved {
+    input_mode: Option<u32>,
+    output_mode: Option<u32>,
+    in_cp: Option<u32>,
+    out_cp: Option<u32>,
+}
+
+impl ConsoleSetup {
+    /// Best effort: a non-console (a pipe, a CI runner) simply gets nothing.
+    pub fn apply() -> Self {
+        #[cfg(windows)]
+        {
+            let saved = unsafe { apply_windows() };
+            Self { saved }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ConsoleSetup {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleMode;
+        unsafe {
+            if let (Some(mode), handle) = (self.saved.input_mode, std_in()) {
+                SetConsoleMode(handle, mode);
+            }
+            if let (Some(mode), handle) = (self.saved.output_mode, std_out()) {
+                SetConsoleMode(handle, mode);
+            }
+            if let Some(cp) = self.saved.in_cp {
+                windows_sys::Win32::System::Console::SetConsoleCP(cp);
+            }
+            if let Some(cp) = self.saved.out_cp {
+                windows_sys::Win32::System::Console::SetConsoleOutputCP(cp);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for ConsoleSetup {
+    fn drop(&mut self) {}
+}
+
+#[cfg(windows)]
+fn std_in() -> *mut core::ffi::c_void {
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    // SAFETY: argument-free console call.
+    unsafe { GetStdHandle(STD_INPUT_HANDLE) }
+}
+
+#[cfg(windows)]
+fn std_out() -> *mut core::ffi::c_void {
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_OUTPUT_HANDLE};
+    // SAFETY: argument-free console call.
+    unsafe { GetStdHandle(STD_OUTPUT_HANDLE) }
+}
+
+#[cfg(windows)]
+unsafe fn apply_windows() -> WindowsSaved {
+    use windows_sys::Win32::System::Console::{
+        DISABLE_NEWLINE_AUTO_RETURN, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP,
+        GetConsoleMode, GetConsoleOutputCP, SetConsoleCP, SetConsoleMode, SetConsoleOutputCP,
+    };
+
+    let mut saved = WindowsSaved::default();
+
+    let out = std_out();
+    let mut mode = 0u32;
+    // SAFETY: console calls on the process's own handles.
+    unsafe {
+        if GetConsoleMode(out, &mut mode) != 0 {
+            saved.output_mode = Some(mode);
+            SetConsoleMode(
+                out,
+                mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+            );
+        }
+        saved.in_cp = Some(GetConsoleCP());
+        saved.out_cp = Some(GetConsoleOutputCP());
+        // 65001 is CP_UTF8.
+        SetConsoleCP(65001);
+        SetConsoleOutputCP(65001);
+    }
+    saved
+}
 
 /// Turns VT input reporting on (or off) for the console we read from.
 ///
@@ -14,13 +124,12 @@
 pub fn set_vt_input(enabled: bool) -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-        SetConsoleMode,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, SetConsoleMode,
     };
 
     // SAFETY: plain console calls on the process's own stdin handle.
     unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let handle = std_in();
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return false;
         }
@@ -54,5 +163,11 @@ mod tests {
     fn toggling_is_safe_without_a_console() {
         let _ = set_vt_input(true);
         let _ = set_vt_input(false);
+    }
+
+    #[test]
+    fn setup_and_restore_are_safe_without_a_console() {
+        let setup = ConsoleSetup::apply();
+        drop(setup);
     }
 }

@@ -12,6 +12,10 @@ use tssh::ssh::{ConnectOptions, HostKeyPolicy, SshConnection};
 use tssh::version;
 
 fn main() -> ExitCode {
+    // Go `setupVirtualTerminal`: VT output processing, no newline auto-return and
+    // UTF-8 code pages, restored on the way out. The VT *input* bit is switched
+    // per mode instead (see `console`).
+    let _console = tssh::console::ConsoleSetup::apply();
     let args = Args::parse();
 
     if args.ver_short {
