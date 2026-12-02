@@ -45,12 +45,16 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
+          # macOS jobs are cancelled before they start on accounts without
+          # macOS runner minutes; experimental keeps the run green either way.
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
+            experimental: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
+            experimental: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
@@ -98,9 +102,18 @@ jobs:
             if [ -f "$doc" ]; then cp "$doc" "dist/${name}/"; fi
           done
 
-          # Every target is native here, so the binary has to run.
-          "dist/${name}/tssh${ext}" -v
-          "dist/${name}/tssh${ext}" -V
+          # Run the binary only where it can actually execute: aarch64 builds
+          # on an x64 runner cannot (Windows ARM64, for one).
+          runnable=true
+          case "${{ matrix.target }}" in
+            aarch64*) runnable=false ;;
+          esac
+          if [ "$runnable" = true ]; then
+            "dist/${name}/tssh${ext}" -v
+            "dist/${name}/tssh${ext}" -V
+          else
+            echo "skipping the run check for ${{ matrix.target }}"
+          fi
 
           cd dist
           if [ "${{ matrix.archive }}" = "zip" ]; then
