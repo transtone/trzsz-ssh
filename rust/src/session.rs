@@ -77,6 +77,8 @@ pub async fn run(
     }
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();
+    // `?` returns below must not leave the local terminal in raw mode.
+    let _raw_guard = RawGuard(raw);
 
     // Pole the terminal size; only meaningful with a pty.
     let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
@@ -185,10 +187,18 @@ pub async fn run(
     if let Some(filter) = filter {
         filter.finish();
     }
-    if raw {
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
     Ok(exit_status.map_or(0, |status| status as i32))
+}
+
+/// Hands the local terminal back however the session ends.
+struct RawGuard(bool);
+
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
 }
 
 fn terminal_size() -> (u32, u32) {
