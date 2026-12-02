@@ -1,0 +1,205 @@
+name: Release tssh (Rust)
+
+# Push a tag (`v0.2.0` or `0.2.0`) and every platform is built and attached to
+# that tag's release.
+on:
+  push:
+    tags:
+      - "v*"
+      - "[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  # Warn (do not block) when the tag and Cargo.toml disagree.
+  check-version:
+    name: Check tag vs Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Compare versions
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "tag=$tag crate=$crate"
+          if [ "$tag" != "$crate" ]; then
+            echo "::warning::tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+          fi
+
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            cross: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            cross: true
+          # macOS
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          # Windows
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            # The ARM64 toolchain is not always present on the runner, and a
+            # failure there must not block the other platforms.
+            experimental: true
+          - target: i686-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            experimental: true
+          # FreeBSD
+          - target: x86_64-unknown-freebsd
+            os: ubuntu-latest
+            archive: tar.gz
+            cross: true
+            experimental: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Build (cross)
+        if: matrix.cross
+        run: cross build --release --locked --target ${{ matrix.target }}
+
+      - name: Build (native)
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="tssh-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/${name}"
+          ext=""
+          case "${{ matrix.target }}" in
+            *windows*) ext=".exe" ;;
+          esac
+          src="target/${{ matrix.target }}/release/tssh${ext}"
+          [ -f "$src" ] || { echo "missing $src"; exit 1; }
+          cp "$src" "dist/${name}/"
+          for doc in LICENSE README.md README.cn.md PORT_STATUS.md; do
+            [ -f "$doc" ] && cp "$doc" "dist/${name}/"
+          done
+
+          # Sanity check, but only where the binary can actually run here:
+          # cross-built binaries die with "Exec format error".
+          runnable=false
+          host_arch="$(uname -m)"
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu|x86_64-unknown-linux-musl)
+              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
+            x86_64-pc-windows-msvc|i686-pc-windows-msvc)
+              runnable=true ;;
+            x86_64-apple-darwin)
+              if [ "$host_arch" = "x86_64" ]; then runnable=true; fi ;;
+            aarch64-apple-darwin)
+              if [ "$host_arch" = "arm64" ]; then runnable=true; fi ;;
+          esac
+          if [ "$runnable" = true ]; then
+            "dist/${name}/tssh${ext}" -v
+            "dist/${name}/tssh${ext}" -V
+          else
+            echo "skipping -v for ${{ matrix.target }} on ${host_arch}"
+            case "${{ matrix.target }}" in
+              *windows*) echo "cross check skipped for a Windows target" ;;
+              *)
+                # Cross builds still have to be the right machine type (`file`
+                # spells x86_64 as `x86-64`).
+                frontend="$(echo "${{ matrix.target }}" | cut -d- -f1)"
+                pattern="$frontend"
+                if [ "$frontend" = "x86_64" ]; then pattern="x86[-_]64"; fi
+                desc="$(file "dist/${name}/tssh${ext}")"
+                echo "$desc" | grep -Eqi "$pattern" \
+                  || { echo "wrong machine type: $desc"; exit 1; } ;;
+            esac
+          fi
+
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a "${name}.zip" "${name}" >/dev/null
+            rm -rf "${name}"
+          else
+            tar czf "${name}.tar.gz" "${name}"
+            rm -rf "${name}"
+          fi
+          ls -l
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tssh-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Attach assets to the release
+    needs: [check-version, build]
+    # Publish whatever was built, even if an experimental target failed.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -l dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip

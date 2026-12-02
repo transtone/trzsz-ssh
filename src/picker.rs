@@ -19,6 +19,7 @@
 //! page, `Home`/`g` and `End`/`G` jump, `Ctrl-E`/`e` clears, `/` toggles search
 //! and `?` toggles the help panel.
 
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -27,6 +28,7 @@ use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 use crate::i18n::{Action, Field, Lang};
 
 /// Rows per page (Go `PromptPageSize`).
+/// Go's default page size; `PromptPageSize` overrides it.
 pub const PAGE_SIZE: usize = 10;
 
 /// One host as the picker shows it.
@@ -185,12 +187,15 @@ pub struct PickerModel {
     query: String,
     searching: bool,
     help: bool,
+    /// Rows per page (`PromptPageSize`, 10 by default).
+    page_size: usize,
 }
 
 impl PickerModel {
-    pub fn new(items: Vec<Item>) -> Self {
+    pub fn new(items: Vec<Item>, page_size: usize) -> Self {
         let mut model = Self {
             items,
+            page_size: page_size.max(1),
             ..Self::default()
         };
         model.refilter();
@@ -230,9 +235,9 @@ impl PickerModel {
 
     /// The rows of the current page.
     pub fn page_rows(&self) -> &[usize] {
-        let page = self.selected / PAGE_SIZE;
-        let start = page * PAGE_SIZE;
-        let end = (start + PAGE_SIZE).min(self.matches.len());
+        let size = self.page_size.max(1);
+        let start = (self.selected / size) * size;
+        let end = (start + size).min(self.matches.len());
         &self.matches[start..end]
     }
 
@@ -304,8 +309,10 @@ impl PickerModel {
         match key {
             Key::Up => self.select(self.selected.saturating_sub(1)),
             Key::Down => self.select((self.selected + 1).min(len.saturating_sub(1))),
-            Key::PageUp => self.select(self.selected.saturating_sub(PAGE_SIZE)),
-            Key::PageDown => self.select((self.selected + PAGE_SIZE).min(len.saturating_sub(1))),
+            Key::PageUp => self.select(self.selected.saturating_sub(self.page_size)),
+            Key::PageDown => {
+                self.select((self.selected + self.page_size).min(len.saturating_sub(1)))
+            }
             Key::Home => self.select(0),
             Key::End => self.select(len.saturating_sub(1)),
             Key::EraseKeys => {
@@ -342,95 +349,201 @@ impl PickerModel {
     }
 }
 
-/// Colours of the `tiny` theme (Go `getThemeColor` defaults).
-mod theme {
-    pub const RESET: &str = "\x1b[0m";
-    pub const FAINT: &str = "\x1b[2m";
-    pub const BOLD: &str = "\x1b[1m";
-    pub const BLUE: &str = "\x1b[34m";
-    pub const GREEN_BOLD: &str = "\x1b[32m\x1b[1m";
-    pub const CYAN: &str = "\x1b[36m";
-    pub const CYAN_BOLD: &str = "\x1b[36m\x1b[1m";
-    pub const MAGENTA: &str = "\x1b[35m";
-    pub const MAGENTA_BOLD: &str = "\x1b[35m\x1b[1m";
-    pub const DEFAULT: &str = "";
+/// The picker's look. Go reads these from `~/.tssh.conf`
+/// (`PromptPageSize`, `PromptCursorIcon`, `PromptSelectedIcon`,
+/// `PromptDetailItems`, `PromptThemeColors`) with the `tiny` theme's defaults.
+#[derive(Debug, Clone)]
+pub struct PickerStyle {
+    pub page_size: usize,
+    pub cursor_icon: String,
+    pub selected_icon: String,
+    /// Which fields the details panel shows, in this order.
+    pub detail_items: Vec<Field>,
+    /// Go colour keys mapped to what was configured, e.g.
+    /// `active_alias -> "cyan|bold"`.
+    colors: HashMap<String, String>,
 }
 
-/// Go's default cursor icon (old Windows consoles fall back to `>>`).
-pub const CURSOR_ICON: &str = "🧨";
-/// Go's multi-select tick.
-pub const SELECTED_ICON: &str = "✔";
+impl Default for PickerStyle {
+    fn default() -> Self {
+        Self {
+            page_size: 10,
+            cursor_icon: "🧨".to_string(),
+            selected_icon: "✔".to_string(),
+            detail_items: Field::ALL.to_vec(),
+            colors: HashMap::new(),
+        }
+    }
+}
+
+impl PickerStyle {
+    /// Applies `~/.tssh.conf` on top of Go's `tiny` defaults.
+    pub fn from_user_config(config: &crate::userconf::UserConfig) -> Self {
+        let mut style = Self {
+            page_size: config.page_size(),
+            ..Self::default()
+        };
+        if let Some(icon) = &config.prompt_cursor_icon {
+            style.cursor_icon = icon.clone();
+        }
+        if let Some(icon) = &config.prompt_selected_icon {
+            style.selected_icon = icon.clone();
+        }
+        if let Some(items) = &config.prompt_detail_items {
+            let fields: Vec<Field> = items
+                .iter()
+                .filter_map(|name| Field::from_name(name))
+                .collect();
+            if !fields.is_empty() {
+                style.detail_items = fields;
+            }
+        }
+        style.colors = config.prompt_theme_colors.clone();
+        style
+    }
+
+    /// The escape sequence for a Go theme colour key, with the `tiny` defaults.
+    fn color(&self, key: &str) -> String {
+        let default = default_color(key);
+        match self.colors.get(key) {
+            Some(value) => ansi_from_go_color(value).unwrap_or(default),
+            None => default,
+        }
+    }
+}
+
+/// Go's `tiny` theme defaults, as escape sequences.
+fn default_color(key: &str) -> String {
+    match key {
+        "help_tips" | "shortcuts" | "details_name" => "\x1b[2m".to_string(), // faint
+        "label_icon" | "inactive_group" => "\x1b[34m".to_string(),           // blue
+        "cursor_icon" | "active_selected" | "inactive_selected" => {
+            "\x1b[32m\x1b[1m".to_string() // green|bold
+        }
+        "active_alias" => "\x1b[36m\x1b[1m".to_string(), // cyan|bold
+        "inactive_alias" => "\x1b[36m".to_string(),      // cyan
+        "active_host" => "\x1b[35m\x1b[1m".to_string(),  // magenta|bold
+        "inactive_host" => "\x1b[35m".to_string(),       // magenta
+        "active_group" => "\x1b[34m\x1b[1m".to_string(), // blue|bold
+        _ => String::new(),
+    }
+}
+
+/// `red`, `cyan|bold`, `faint`, `#rrggbb`, `123` — the spellings Go's theme
+/// accepts.
+fn ansi_from_go_color(value: &str) -> Option<String> {
+    let mut out = String::new();
+    for part in value.split('|') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "bold" => out.push_str("\x1b[1m"),
+            "faint" | "dim" => out.push_str("\x1b[2m"),
+            "italic" => out.push_str("\x1b[3m"),
+            "underline" => out.push_str("\x1b[4m"),
+            "reverse" => out.push_str("\x1b[7m"),
+            name => {
+                if let Some(code) = named_color(name) {
+                    out.push_str(&format!("\x1b[{code}m"));
+                } else if let Some(hex) = part.strip_prefix('#') {
+                    let (r, g, b) = parse_hex(hex)?;
+                    out.push_str(&format!("\x1b[38;2;{r};{g};{b}m"));
+                } else if let Ok(index) = part.parse::<u8>() {
+                    out.push_str(&format!("\x1b[38;5;{index}m"));
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn named_color(name: &str) -> Option<u8> {
+    Some(match name {
+        "black" => 30,
+        "red" => 31,
+        "green" => 32,
+        "yellow" => 33,
+        "blue" => 34,
+        "magenta" | "purple" => 35,
+        "cyan" => 36,
+        "white" => 37,
+        "default" => 39,
+        _ => return None,
+    })
+}
+
+fn parse_hex(hex: &str) -> Option<(u8, u8, u8)> {
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
 /// Marks the search field on the tips line.
 pub const SEARCH_ICON: &str = "🔍";
 
 /// Renders one frame. Kept free of terminal calls so it can be tested.
-pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> {
+pub fn render(
+    model: &PickerModel,
+    lang: Lang,
+    size: (u16, u16),
+    style: &PickerStyle,
+) -> Vec<String> {
     let width = usize::from(size.0).max(20);
+    let reset = "\x1b[0m";
+    let faint = style.color("help_tips");
     let mut lines = Vec::new();
 
     if model.help() {
-        lines.push(format!(
-            "{}{}{}",
-            theme::FAINT,
-            lang.shortcuts_title(),
-            theme::RESET
-        ));
+        let tint = style.color("shortcuts");
+        lines.push(format!("{tint}{}{reset}", lang.shortcuts_title()));
         for line in shortcut_lines(model.searching(), lang) {
-            lines.push(format!("{}{}{}", theme::FAINT, line, theme::RESET));
+            lines.push(format!("{tint}{line}{reset}"));
         }
         return lines;
     }
 
-    // The tips line doubles as the search line: the query is appended to it, so
-    // the list does not lose a row to a separate prompt.
-    // While searching the line is only the search field: the key hints are not
-    // needed then, and the blank space keeps the list where it was.
+    // The tips line doubles as the search line: while searching it is only the
+    // search field, otherwise it carries the key hints.
     if model.searching() {
         lines.push(format!(
-            "{}{}{} {}{}{}▏",
-            theme::BLUE,
-            theme::BOLD,
+            "{}{} {}▏{reset}",
+            style.color("label_icon"),
             SEARCH_ICON,
-            theme::RESET,
-            theme::DEFAULT,
-            model.query()
+            model.query(),
         ));
     } else {
-        lines.push(format!(
-            "{}{}{}",
-            theme::FAINT,
-            lang.help_tips(),
-            theme::RESET
-        ));
+        lines.push(format!("{faint}{}{reset}", lang.help_tips()));
     }
 
-    let rows = model.page_rows();
-    for &index in rows {
+    for &index in model.page_rows() {
         let item = model.item(index);
         let is_selected = model.is_selected(index);
-        lines.push(render_row(item, is_selected, width));
+        lines.push(render_row(item, is_selected, width, style));
     }
-    if rows.is_empty() {
-        lines.push(format!(
-            "{}{}{}",
-            theme::FAINT,
-            lang.no_match(),
-            theme::RESET
-        ));
+    if model.page_rows().is_empty() {
+        lines.push(format!("{faint}{}{reset}", lang.no_match()));
     }
 
     if let Some(item) = model.selected_item() {
         lines.push(format!(
-            "{}{} {} {}{}",
-            theme::FAINT,
+            "{}{} {} {}{reset}",
+            style.color("details_title"),
             "---------",
             lang.details_title(),
-            "----------",
-            theme::RESET
+            "----------"
         ));
-        // Go's `PromptDetailItems` order first, then whatever else this host
-        // sets in its ssh_config (already sorted by the caller).
-        let mut fields: Vec<(String, String)> = Field::ALL
+        // The configured detail items first, then whatever else this host sets
+        // in its ssh_config (already sorted by the caller).
+        let mut fields: Vec<(String, String)> = style
+            .detail_items
             .iter()
             .filter_map(|&field| {
                 item.field(field)
@@ -449,60 +562,67 @@ pub fn render(model: &PickerModel, lang: Lang, size: (u16, u16)) -> Vec<String> 
             .unwrap_or(0);
         // Two spaces of padding, like the tabwriter Go feeds the details through.
         let column = name_width + 2;
+        let name_style = style.color("details_name");
+        let value_style = style.color("details_value");
         for (name, value) in fields {
             let pad = column.saturating_sub(width_of(&name));
             let value = truncate(&value, width.saturating_sub(column));
             lines.push(format!(
-                "{}{}{}{}{}{}",
-                theme::FAINT,
-                name,
-                " ".repeat(pad),
-                theme::RESET,
-                theme::DEFAULT,
-                value
+                "{name_style}{name}{}{reset}{value_style}{value}{reset}",
+                " ".repeat(pad)
             ));
         }
     }
 
-    // Never draw more lines than the terminal has; the details go first.
+    // Never draw more lines than the terminal has.
     lines.truncate(usize::from(size.1).max(1));
     lines
 }
 
-fn render_row(item: &Item, is_selected: bool, width: usize) -> String {
+fn render_row(item: &Item, is_selected: bool, width: usize, style: &PickerStyle) -> String {
+    let reset = "\x1b[0m";
     let icon = if is_selected {
-        format!("{} {} {}", theme::GREEN_BOLD, CURSOR_ICON, theme::RESET)
+        format!(
+            "{} {} {reset}",
+            style.color("cursor_icon"),
+            style.cursor_icon
+        )
     } else {
         // Two cells for the icon plus one, so aliases line up.
         "   ".to_string()
     };
     let tick = if item.selected {
-        format!("{}{} {}", theme::GREEN_BOLD, SELECTED_ICON, theme::RESET)
+        format!(
+            "{}{} {reset}",
+            style.color(if is_selected {
+                "active_selected"
+            } else {
+                "inactive_selected"
+            }),
+            style.selected_icon
+        )
     } else {
         "  ".to_string()
     };
-    let (alias_style, host_style, group_style) = if is_selected {
-        (theme::CYAN_BOLD, theme::MAGENTA_BOLD, theme::BLUE)
+    let (alias_key, host_key, group_key) = if is_selected {
+        ("active_alias", "active_host", "active_group")
     } else {
-        (theme::CYAN, theme::MAGENTA, theme::BLUE)
+        ("inactive_alias", "inactive_host", "inactive_group")
     };
     let mut line = format!(
-        "{icon}{tick}{}{}{}{}",
-        alias_style,
+        "{icon}{tick}{}{}{}",
+        style.color(alias_key),
         item.alias,
-        theme::RESET,
-        host_style
+        reset
     );
     if let Some(host) = item.host_suffix() {
-        line.push_str(&format!(" ({host})"));
+        line.push_str(&format!("{} ({host}){reset}", style.color(host_key)));
     }
-    line.push_str(theme::RESET);
     if !item.group_labels.is_empty() {
         line.push_str(&format!(
-            "  {}{}{}",
-            group_style,
-            item.group_labels,
-            theme::RESET
+            "  {}{}{reset}",
+            style.color(group_key),
+            item.group_labels
         ));
     }
     truncate_keeping_ansi(&line, width)
@@ -658,7 +778,7 @@ impl Screen {
 
 /// Run the picker inline. `Cancelled` when there is nothing to show or the user
 /// gave up.
-pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
+pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     if items.is_empty() {
         return Ok(Choice::Cancelled);
     }
@@ -669,7 +789,7 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
     // how many rows to move down first, e.g. `TSSH_PICKER_DUMP=3`;
     // `TSSH_PICKER_SEARCH=rock` also enters search mode with that query.
     if let Some(value) = std::env::var_os("TSSH_PICKER_DUMP") {
-        let mut model = PickerModel::new(items);
+        let mut model = PickerModel::new(items, style.page_size);
         let downs: usize = value.to_string_lossy().parse().unwrap_or(0);
         for _ in 0..downs {
             model.on_key(Key::Down);
@@ -681,7 +801,7 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
             }
         }
         let size = terminal::size().unwrap_or((100, 30));
-        for line in render(&model, lang, size) {
+        for line in render(&model, lang, size, &style) {
             println!("{line}");
         }
         return Ok(Choice::Cancelled);
@@ -691,14 +811,14 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
         anyhow::bail!("cannot show the host list: no terminal");
     }
 
-    let mut model = PickerModel::new(items);
+    let mut model = PickerModel::new(items, style.page_size);
     enable_raw_mode()?;
     // The picker reads console *events* (crossterm), not VT bytes, so the VT
     // input bit must be off. Setting it explicitly also undoes the bit a killed
     // session may have left behind — otherwise Enter arrives as a character
     // instead of a key and the list never confirms.
     crate::console::set_vt_input(false);
-    let outcome = event_loop(&mut model, lang);
+    let outcome = event_loop(&mut model, lang, &style);
     disable_raw_mode()?;
 
     // Leave the choice on a plain line, like Go does.
@@ -711,7 +831,7 @@ pub fn pick(items: Vec<Item>) -> anyhow::Result<Choice> {
     outcome
 }
 
-fn event_loop(model: &mut PickerModel, lang: Lang) -> anyhow::Result<Choice> {
+fn event_loop(model: &mut PickerModel, lang: Lang, style: &PickerStyle) -> anyhow::Result<Choice> {
     let mut screen = Screen {
         dirty: true,
         ..Screen::default()
@@ -719,7 +839,7 @@ fn event_loop(model: &mut PickerModel, lang: Lang) -> anyhow::Result<Choice> {
     loop {
         if screen.dirty {
             let size = terminal::size().unwrap_or((80, 24));
-            let lines = render(model, lang, size);
+            let lines = render(model, lang, size, style);
             screen.draw(&lines)?;
         }
         let Event::Key(key) = event::read()? else {
@@ -755,6 +875,14 @@ mod tests {
         vec![office, github, Item::new("rocky-dev")]
     }
 
+    fn style() -> PickerStyle {
+        PickerStyle::default()
+    }
+
+    fn model() -> PickerModel {
+        PickerModel::new(items(), PAGE_SIZE)
+    }
+
     fn plain(lines: &[String]) -> Vec<String> {
         lines
             .iter()
@@ -779,8 +907,8 @@ mod tests {
 
     #[test]
     fn the_frame_matches_the_go_layout() {
-        let model = PickerModel::new(items());
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let model = model();
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert_eq!(
             frame[0],
             "Use ← ↓ ↑ → h j k l to navigate, / toggles search, ? toggles help, Esc to quit"
@@ -802,8 +930,8 @@ mod tests {
     /// The query shares the tips line, and shows a caret while editing.
     #[test]
     fn the_query_only_shows_while_searching() {
-        let mut model = PickerModel::new(items());
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let mut model = model();
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert!(
             !frame[0].contains(SEARCH_ICON),
             "not searching, so no icon: {:?}",
@@ -813,7 +941,7 @@ mod tests {
         for ch in "rock".chars() {
             model.on_key(Key::Char(ch));
         }
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert!(
             frame[0].starts_with(SEARCH_ICON),
             "search line starts with the icon: {:?}",
@@ -827,7 +955,7 @@ mod tests {
         assert!(frame[0].ends_with(" rock▏"), "{:?}", frame[0]);
         // Leaving search hides the query and drops the filter with it.
         model.on_key(Key::Escape);
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert!(!frame[0].contains(SEARCH_ICON), "{:?}", frame[0]);
         assert!(frame[0].contains("toggles"), "{:?}", frame[0]);
         assert!(frame[1].contains("office"), "{:?}", frame[1]);
@@ -835,9 +963,9 @@ mod tests {
 
     #[test]
     fn the_details_show_the_selected_host_options() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::Down);
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         let details = frame.join("\n");
         assert!(details.contains("ProxyCommand:"), "{details}");
         assert!(details.contains("ncat.exe"), "{details}");
@@ -847,17 +975,20 @@ mod tests {
 
     #[test]
     fn the_selected_row_carries_the_cursor_icon_and_the_others_do_not() {
-        let model = PickerModel::new(items());
-        let frame = render(&model, Lang::English, (100, 30));
-        assert!(frame[1].contains(CURSOR_ICON), "first row is selected");
-        assert!(!frame[2].contains(CURSOR_ICON));
+        let model = model();
+        let frame = render(&model, Lang::English, (100, 30), &style());
+        assert!(
+            frame[1].contains(style().cursor_icon.as_str()),
+            "first row is selected"
+        );
+        assert!(!frame[2].contains(style().cursor_icon.as_str()));
     }
 
     #[test]
     fn moving_down_moves_the_icon_and_the_details() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::Down);
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert!(frame[2].contains("github.com"));
         let details = frame.join("\n");
         assert!(details.contains("ssh.github.com"), "{details}");
@@ -868,7 +999,7 @@ mod tests {
 
     #[test]
     fn searching_filters_and_escape_leaves_search() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::ToggleSearch);
         assert!(model.searching());
         for ch in "rock".chars() {
@@ -885,9 +1016,9 @@ mod tests {
 
     #[test]
     fn the_help_panel_lists_the_shortcuts() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::ToggleHelp);
-        let frame = plain(&render(&model, Lang::English, (100, 30)));
+        let frame = plain(&render(&model, Lang::English, (100, 30), &style()));
         assert!(frame[0].contains("Shortcuts:"));
         assert!(frame.iter().any(|line| line.contains("Move Next")));
         assert!(frame.iter().any(|line| line.contains("Tgl  Help")));
@@ -896,7 +1027,7 @@ mod tests {
     #[test]
     fn pages_hold_ten_rows() {
         let items: Vec<Item> = (0..25).map(|i| Item::new(format!("host{i}"))).collect();
-        let mut model = PickerModel::new(items);
+        let mut model = PickerModel::new(items, PAGE_SIZE);
         assert_eq!(model.page_rows().len(), PAGE_SIZE);
         assert_eq!(model.page_rows()[0], 0);
         model.on_key(Key::PageDown);
@@ -934,20 +1065,20 @@ mod tests {
 
     #[test]
     fn enter_returns_the_alias_and_quit_cancels() {
-        let mut model = PickerModel::new(items());
-        model.on_key(Key::Down);
+        let mut picker = model();
+        picker.on_key(Key::Down);
         assert_eq!(
-            model.on_key(Key::Confirm),
+            picker.on_key(Key::Confirm),
             Some(Choice::Host("github.com".into()))
         );
-        let mut model = PickerModel::new(items());
-        assert_eq!(model.on_key(Key::Quit), Some(Choice::Cancelled));
+        let mut picker = model();
+        assert_eq!(picker.on_key(Key::Quit), Some(Choice::Cancelled));
     }
 
     /// Esc quits, but leaves search mode first (one key, one meaning).
     #[test]
     fn escape_leaves_search_then_quits() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::ToggleSearch);
         assert!(model.searching());
         assert_eq!(model.on_key(Key::Escape), None);
@@ -984,8 +1115,8 @@ mod tests {
             ("Compression".to_string(), "yes".to_string()),
             ("ServerAliveInterval".to_string(), "30".to_string()),
         ];
-        let model = PickerModel::new(vec![item]);
-        let frame = plain(&render(&model, Lang::English, (100, 40)));
+        let model = PickerModel::new(vec![item], PAGE_SIZE);
+        let frame = plain(&render(&model, Lang::English, (100, 40), &style()));
         let details: Vec<&String> = frame.iter().filter(|line| line.contains(":")).collect();
         let port_at = details
             .iter()
@@ -1005,7 +1136,7 @@ mod tests {
 
     #[test]
     fn letters_navigate_only_outside_search_mode() {
-        let mut model = PickerModel::new(items());
+        let mut model = model();
         model.on_key(Key::Char('j'));
         assert_eq!(model.selected_index(), 1);
         assert_eq!(model.query(), "");
@@ -1016,8 +1147,8 @@ mod tests {
 
     #[test]
     fn the_chinese_frame_is_translated() {
-        let model = PickerModel::new(items());
-        let frame = plain(&render(&model, Lang::Chinese, (100, 30)));
+        let model = model();
+        let frame = plain(&render(&model, Lang::Chinese, (100, 30), &style()));
         assert!(frame[0].contains("导航"), "{frame:?}");
         assert!(frame.join("\n").contains("服务器详情"));
         assert!(frame.join("\n").contains("别名:"));
@@ -1025,7 +1156,7 @@ mod tests {
 
     #[test]
     fn a_narrow_terminal_truncates_the_rows() {
-        let frame = render(&PickerModel::new(items()), Lang::English, (20, 30));
+        let frame = render(&model(), Lang::English, (20, 30), &style());
         for line in frame.iter().filter(|line| line.contains('(')) {
             let visible = plain(std::slice::from_ref(line))[0].chars().count();
             assert!(visible <= 20, "{:?} is {visible} wide", visible);

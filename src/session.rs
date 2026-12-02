@@ -456,9 +456,33 @@ impl FilterPump {
         // survives: the protocol then runs over TCP, not through the pane.
         filter.set_tunnel_connector(tunnel_connector(tunnels));
 
-        // `--download-path` decides where received files land.
+        // `--download-path` decides where received files land; `~/.tssh.conf`'s
+        // `DefaultDownloadPath` is the fallback (Go reads it the same way).
         if let Some(path) = &options.download_path {
             filter.set_default_download_path(path.clone());
+        } else if let Some(path) = &crate::userconf::global().default_download_path {
+            filter.set_default_download_path(path.clone());
+        }
+        // The rest of the transfer settings only come from `~/.tssh.conf`, like
+        // Go's `DefaultUploadPath`, `DragFileUploadCommand`, and friends.
+        let user = crate::userconf::global();
+        if let Some(path) = &user.default_upload_path {
+            filter.set_default_upload_path(path.clone());
+        }
+        if let Some(dirs) = &user.allowed_auto_upload_dirs {
+            filter.set_allowed_auto_upload_dirs(dirs.clone());
+        }
+        if let Some(command) = &user.drag_file_upload_command {
+            filter.set_drag_file_upload_command(command.clone());
+        }
+        if let Some(pair) = &user.progress_color_pair {
+            filter.set_progress_color_pair(pair.clone());
+        }
+        if let Some(value) = &user.zmodem_auto_rename {
+            filter.set_zmodem_auto_rename(matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            ));
         }
         // `--upload-file` arms the next upload trigger (`tssh -U`); Go reports a
         // failure if the upload never starts, so surface it on stderr.

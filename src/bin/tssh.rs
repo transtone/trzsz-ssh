@@ -37,7 +37,23 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> anyhow::Result<i32> {
-    let config = SshConfigFile::load(args.config_file.as_deref())?;
+    // `~/.tssh.conf` first: it can name the ssh config file, the language and the
+    // picker's look, all of which the rest of the startup asks for.
+    let user_config = tssh::userconf::global();
+    if args.debug {
+        eprintln!("tssh: user config {user_config:?}");
+    }
+    let config = if user_config.disables_ssh_config() {
+        // Go `ConfigPath = none`: run with no ssh config at all.
+        SshConfigFile::empty()
+    } else {
+        let file = args.config_file.clone().or_else(|| {
+            user_config
+                .ssh_config_path()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
+        SshConfigFile::load(file.as_deref())?
+    };
 
     if args.list_hosts {
         for host in config.host_names() {
@@ -57,7 +73,8 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 anyhow::bail!("no destination given (try `tssh --help`)");
             }
             let items = host_items(&config, &args);
-            match tssh::picker::pick(items)? {
+            let style = tssh::picker::PickerStyle::from_user_config(user_config);
+            match tssh::picker::pick(items, style)? {
                 tssh::picker::Choice::Host(host) => host,
                 tssh::picker::Choice::Cancelled => return Ok(0),
             }

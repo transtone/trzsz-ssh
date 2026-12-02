@@ -2769,7 +2769,7 @@ dependencies = [
 
 [[package]]
 name = "tssh"
-version = "0.1.28"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2780,6 +2780,7 @@ dependencies = [
  "rpassword",
  "russh",
  "russh-keys",
+ "serde_json",
  "shlex",
  "ssh2-config",
  "tokio",

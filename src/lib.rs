@@ -12,5 +12,6 @@ pub mod picker;
 pub mod proxy;
 pub mod session;
 pub mod ssh;
+pub mod userconf;
 pub mod version;
 pub mod winargs;

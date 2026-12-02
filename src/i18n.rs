@@ -35,6 +35,13 @@ impl Lang {
     pub fn current() -> Lang {
         static LANG: OnceLock<Lang> = OnceLock::new();
         *LANG.get_or_init(|| {
+            // `~/.tssh.conf`'s `Language = english|chinese` is the explicit
+            // user choice, so it outranks the environment.
+            if let Some(value) = crate::userconf::global().language.as_deref()
+                && let Some(lang) = Lang::from_name_opt(value)
+            {
+                return lang;
+            }
             if let Some(value) = std::env::var_os("TSSH_LANG") {
                 return Lang::from_name(&value.to_string_lossy());
             }
@@ -46,6 +53,16 @@ impl Lang {
             }
             Lang::English
         })
+    }
+
+    /// Like [`Lang::from_name`] but `None` for an unknown name, so callers can
+    /// fall through to the next source instead of forcing English.
+    fn from_name_opt(name: &str) -> Option<Lang> {
+        match name.trim().to_lowercase().as_str() {
+            "zh" | "cn" | "chinese" | "zh_cn" | "zh-cn" => Some(Lang::Chinese),
+            "en" | "english" | "en_us" | "en-us" => Some(Lang::English),
+            _ => None,
+        }
     }
 
     /// `LC_ALL` / `LC_MESSAGES` / `LANG`, when one of them names a language.
@@ -230,6 +247,23 @@ impl Field {
         Field::ProxyJump,
         Field::RemoteCommand,
     ];
+
+    /// A name from `PromptDetailItems`, case-insensitively.
+    pub fn from_name(name: &str) -> Option<Field> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "alias" => Field::Alias,
+            "host" | "hostname" => Field::Host,
+            "port" => Field::Port,
+            "user" => Field::User,
+            "grouplabels" => Field::GroupLabels,
+            "identityfile" => Field::IdentityFile,
+            "proxycommand" => Field::ProxyCommand,
+            "proxyjump" => Field::ProxyJump,
+            "remotecommand" => Field::RemoteCommand,
+            // `UdpMode`, `TsshdPath`, … are not modelled yet.
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(test)]
