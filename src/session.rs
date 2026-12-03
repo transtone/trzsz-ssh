@@ -65,6 +65,36 @@ impl SessionOptions {
     }
 }
 
+/// Go `kExitCodeSignalKill`.
+#[cfg(unix)]
+const EXIT_CODE_SIGNAL_KILL: i32 = 206;
+
+/// SIGTERM (from `kill`) and SIGHUP (terminal gone) end the session. Ctrl+C is
+/// deliberately absent: in a raw-mode session it is a byte for the server, and
+/// `-N` installs its own handler.
+fn watch_exit_signals() {
+    #[cfg(unix)]
+    {
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let (Ok(mut terminate), Ok(mut hangup)) = (
+                signal(SignalKind::terminate()),
+                signal(SignalKind::hangup()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            // The session owns the terminal, so hand it back before leaving.
+            let _ = crossterm::terminal::disable_raw_mode();
+            eprintln!("\r\ntssh: signal from the operating system");
+            std::process::exit(EXIT_CODE_SIGNAL_KILL);
+        });
+    }
+}
+
 /// Opens the pty (unless disabled), runs the shell or the command, and pumps
 /// both directions until the channel closes.
 pub async fn run(
@@ -72,6 +102,9 @@ pub async fn run(
     command: Option<String>,
     options: SessionOptions,
 ) -> Result<i32> {
+    // Go `handleExitSignals`: a kill or a closed terminal ends the session, and
+    // the terminal must not be left in raw mode on the way out.
+    watch_exit_signals();
     let stdin_is_tty = std::io::stdin().is_terminal();
     let want_pty = !options.disable_tty && (options.force_tty || stdin_is_tty || command.is_none());
 

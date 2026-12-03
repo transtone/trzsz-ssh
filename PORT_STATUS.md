@@ -53,7 +53,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | `makeStdinRaw` / `resetStdin` | raw mode + 还原 | ✅ crossterm + `RawGuard` |
 | `getTerminalSize` | 终端尺寸 | ✅ `terminal_size` |
 | `onTerminalResize` | win: `WINDOW_BUFFER_SIZE_EVENT`；unix: SIGWINCH | 🟡 unix 用 SIGWINCH；win 仍 200ms 轮询 |
-| `forwardInput` + `console.go` `runConsole` | Enter 后按转义字符开控制台：`~` 原样发送、`.` 断开、`q` 返回；`-o EscapeChar=` / `-o ConsoleEscapeTime=` | ✅ `src/escape.rs`（`~^Z` 挂起未做） |
+| `forwardInput` + `console.go` `runConsole` | Enter 后按转义字符开控制台：`~` 原样发送、`.` 断开、`q` 返回；`-o EscapeChar=` / `-o ConsoleEscapeTime=` | ✅ `src/escape.rs`（`Ctrl+Z` 菜单项 → `termctl::suspend`） |
 | `splitCommandLine` (win) | Windows 命令行拆分的转义规则 | ✅ `src/winargs.rs`（MSVCRT 规则；ProxyCommand 已用） |
 | `getKeyboardInput` / `getStderrOutput` | win: 重新打开 `CONIN$`/`CONOUT$`（管道场景下也要能读键） | ⬜ |
 | `sttyMakeRaw` / `sttyReset` / `sttySize` | 老 Windows 无 VT 时退回 `stty` | ⬜ |
@@ -61,9 +61,9 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | `sttyExecutable` + `>>`/`++` 图标降级 | 老控制台降级 | ⬜ |
 | `isSshTmuxEnv` | 判断处于 ssh/tmux 以调整行为 | ⬜ |
 | `forwardOutput` / `wrapStdIO` | stdout/stderr 分流与转发 | 🟡 单路 stdout |
-| `terminalController` (unix 467 行) | 前后台 job control、SIGCONT、raw 恢复 | ⬜ |
-| `suspendProcess` | Ctrl-Z 挂起 | ⬜ |
-| `ctrl_*.go` | 信号转发与中断语义 | 🟡 仅 Ctrl-C 停止传输 |
+| `terminalController` (unix 467 行) | 前后台 job control、SIGCONT、raw 恢复 | 🟡 `src/termctl.rs`：`is_foreground()`（`tcgetpgrp` vs `getpgrp`）+ 挂起前交还终端、恢复后重新 raw；**缺** Go 那个 100ms 后台监视循环与 `onForeground` 重绘回调 |
+| `suspendProcess` | Ctrl-Z 挂起 | ✅ `src/termctl.rs`（`SIGSTOP`，Windows 同 Go 一样是空实现） |
+| `ctrl_*.go` | 信号转发与中断语义 | 🟡 仅 Ctrl-C 停止传输；`SIGTERM`/`SIGHUP` 走 Go `handleExitSignals`（先还 raw 再以 206 退出）；**缺** ControlMaster 那套 |
 
 ## 建议顺序
 

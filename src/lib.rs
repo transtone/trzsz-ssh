@@ -19,6 +19,7 @@ pub mod proxy;
 pub mod secret;
 pub mod session;
 pub mod ssh;
+pub mod termctl;
 pub mod tokens;
 pub mod userconf;
 pub mod version;

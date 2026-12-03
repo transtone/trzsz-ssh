@@ -2874,6 +2874,7 @@ dependencies = [
  "flate2",
  "git2",
  "hmac",
+ "libc",
  "regex-lite",
  "rpassword",
  "russh",

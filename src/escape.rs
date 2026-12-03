@@ -122,6 +122,12 @@ impl Read for EscapeReader {
                         return Ok(0);
                     }
                     Action::Continue => continue,
+                    Action::Suspend => {
+                        // Blocks until the shell resumes us, then re-raws.
+                        crate::termctl::suspend();
+                        // The menu is gone; swallow this read like `q`.
+                        continue;
+                    }
                 }
             }
             return Ok(n);
@@ -136,6 +142,8 @@ enum Action {
     Quit,
     /// The menu closed; keep reading.
     Continue,
+    /// `Ctrl+Z` in the menu: stop this process until the shell resumes it.
+    Suspend,
 }
 
 impl EscapeReader {
@@ -161,10 +169,13 @@ impl EscapeReader {
             err,
             "\r\n*** tssh console ***\r\n\
              \x20{shown} : send the escape character\r\n\
-             \x20. : terminate the session\r\n\
-             \x20q : return to the session\r\n\
-             Press a key: "
+             \x20. : terminate the session\r\n"
         );
+        // Go adds the suspend item on everything but Windows.
+        if cfg!(unix) {
+            let _ = write!(err, "\x20Ctrl+Z : suspend the tssh process\r\n");
+        }
+        let _ = write!(err, "\x20q : return to the session\r\nPress a key: ");
         let _ = err.flush();
 
         let mut byte = [0u8; 1];
@@ -176,6 +187,8 @@ impl EscapeReader {
         }
         match byte[0] {
             b'.' => Action::Quit,
+            // Go `console.go`: the stop happens after the menu has quit.
+            0x1a if cfg!(unix) => Action::Suspend,
             b'q' | b'Q' | 0x1b | 0x03 => Action::Continue,
             other if other == config.escape => Action::SendByte(config.escape),
             other if other == key => Action::SendByte(config.escape),

@@ -36,6 +36,11 @@ unicode-width = "0.2.3"
 ureq = "2"
 windows-sys = { version = "0.101.0", features = ["Win32_Globalization", "Win32_Foundation", "Win32_System_Console"] }
 
+# `Ctrl+Z` suspend and the foreground check talk to the tty directly (Go does
+# the same through `golang.org/x/sys/unix`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # ssh2-config depends on git2 -> libgit2-sys -> openssl-sys. Windows uses the
 # platform TLS, but Unix needs OpenSSL headers that neither the macOS runners
 # nor the `cross` containers ship, so vendor it there (built from source).
