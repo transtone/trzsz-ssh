@@ -46,6 +46,11 @@ pub struct ResolvedHost {
     pub send_env: Vec<String>,
     /// `SetEnv` pairs, already split on the first `=`.
     pub set_env: Vec<(String, String)>,
+    /// `--dns` / `CustomDnsServer`, parsed once at startup.
+    pub dns: Option<crate::dnsq::Server>,
+    /// `-4` / `-6`.
+    pub ipv4_only: bool,
+    pub ipv6_only: bool,
     /// X11 forwarding knobs, straight from the config (`-o` applied later).
     pub x11_forward: Option<String>,
     pub x11_trusted: Option<String>,
@@ -516,6 +521,21 @@ impl SshConfigFile {
                 .or_else(|| unsupported(&params, "RequestTTY")),
             send_env: option_splits("SendEnv", &from_option, &extra, &params),
             set_env: set_env_pairs(&from_option, &extra, &params)?,
+            // Go `setDNS`: `--dns` wins over `~/.tssh.conf`'s CustomDnsServer.
+            dns: args
+                .dns
+                .clone()
+                .or_else(|| crate::userconf::global().custom_dns_server.clone())
+                .filter(|spec| !spec.trim().is_empty())
+                .and_then(|spec| match crate::dnsq::Server::parse(&spec) {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        eprintln!("tssh: invalid DNS server [{spec}]: {err}");
+                        None
+                    }
+                }),
+            ipv4_only: args.ipv4_only,
+            ipv6_only: args.ipv6_only,
             x11_forward: from_option("ForwardX11")
                 .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ForwardX11")))
                 .or_else(|| unsupported(&params, "ForwardX11")),

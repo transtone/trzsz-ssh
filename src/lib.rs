@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod config;
 pub mod console;
 pub mod destination;
+pub mod dnsq;
 pub mod effective;
 pub mod envcheck;
 pub mod escape;

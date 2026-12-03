@@ -271,7 +271,6 @@ impl Args {
             }
         };
         check(self.control_master, "-M");
-        check(self.dns.is_some(), "--dns");
         check(
             self.udp || self.kcp || self.quic || self.attach,
             "--udp/--kcp/--quic/--attach",

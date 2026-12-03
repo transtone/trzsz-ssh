@@ -41,7 +41,9 @@ fn main() -> ExitCode {
     match run(args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(err) => {
-            eprintln!("tssh: {err}");
+            // `{:#}` keeps the causes: "context: cause", like Go's `%v` on a
+            // wrapped error, so a failed lookup still says why.
+            eprintln!("tssh: {err:#}");
             ExitCode::from(1)
         }
     }

@@ -61,6 +61,12 @@ pub struct ConnectOptions {
     pub cipher_spec: Option<String>,
     /// `KexAlgorithms` verbatim.
     pub kex_spec: Option<String>,
+    /// `--dns` or `~/.tssh.conf` `CustomDnsServer`: resolve the host with this
+    /// server instead of the system resolver.
+    pub dns: Option<crate::dnsq::Server>,
+    /// `-4` / `-6`: only keep addresses of that family.
+    pub ipv4_only: bool,
+    pub ipv6_only: bool,
     /// The session owns the keep-alive task (Go semantics), so russh must not
     /// send its own; the `-N` path has no session and keeps russh's.
     pub keepalive_by_session: bool,
@@ -92,6 +98,9 @@ impl ConnectOptions {
             server_alive_count_max: host.server_alive_count_max,
             cipher_spec: host.cipher_spec.clone(),
             kex_spec: host.kex_spec.clone(),
+            dns: host.dns.clone(),
+            ipv4_only: host.ipv4_only,
+            ipv6_only: host.ipv6_only,
             keepalive_by_session: true,
         }
     }
@@ -368,13 +377,66 @@ async fn connect_first(
         .with_context(|| format!("handshake through ProxyCommand with {}", target_of(target)));
     }
 
-    client::connect(
-        Arc::clone(config),
-        (target.host.as_str(), target.port),
-        handler_for(target, remote_forwards),
-    )
-    .await
-    .with_context(|| format!("connect to {}", target_of(target)))
+    dial_with_dns(config, target, remote_forwards).await
+}
+
+/// Go `setDNS`: when a custom server is configured, ask it for the host's
+/// addresses and dial those, instead of leaving the name to the system.
+async fn dial_with_dns(
+    config: &Arc<client::Config>,
+    target: &ConnectOptions,
+    remote_forwards: &Arc<crate::forward::RemoteForwards>,
+) -> Result<Handle<ClientHandler>> {
+    let addresses = match &target.dns {
+        // A literal address never needs the resolver.
+        Some(server) if target.host.parse::<std::net::IpAddr>().is_err() => {
+            // Go replaces the whole resolver, so a failure fails the connection
+            // instead of silently falling back to the system one.
+            crate::dnsq::lookup_addresses(server, &target.host, std::time::Duration::from_secs(5))
+                .with_context(|| format!("{server} lookup for {}", target.host))?
+        }
+        _ => Vec::new(),
+    };
+    let addresses: Vec<std::net::IpAddr> = addresses
+        .into_iter()
+        .filter(|address| {
+            if target.ipv4_only {
+                address.is_ipv4()
+            } else if target.ipv6_only {
+                address.is_ipv6()
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    if addresses.is_empty() {
+        if target.dns.is_some() && target.host.parse::<std::net::IpAddr>().is_err() {
+            anyhow::bail!("{} has no A or AAAA record", target.host);
+        }
+        return client::connect(
+            Arc::clone(config),
+            (target.host.as_str(), target.port),
+            handler_for(target, remote_forwards),
+        )
+        .await
+        .with_context(|| format!("connect to {}", target_of(target)));
+    }
+
+    let mut last: Option<anyhow::Error> = None;
+    for address in addresses {
+        match client::connect(
+            Arc::clone(config),
+            (address, target.port),
+            handler_for(target, remote_forwards),
+        )
+        .await
+        {
+            Ok(handle) => return Ok(handle),
+            Err(err) => last = Some(anyhow!(err)),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow!("connect to {}", target_of(target))))
 }
 
 /// Go `modifyAlgorithmList`: `+` appends, `^` prepends, `-` removes (wildcards
@@ -972,6 +1034,9 @@ mod algorithm_tests {
             forward_agent: false,
             server_alive_interval: 0,
             server_alive_count_max: 3,
+            dns: None,
+            ipv4_only: false,
+            ipv6_only: false,
             cipher_spec: Some("+aes128-ctr".to_string()),
             kex_spec: None,
             keepalive_by_session: true,
@@ -1027,6 +1092,9 @@ mod certificate_tests {
             forward_agent: false,
             server_alive_interval: 0,
             server_alive_count_max: 3,
+            dns: None,
+            ipv4_only: false,
+            ipv6_only: false,
             cipher_spec: None,
             kex_spec: None,
             keepalive_by_session: true,
