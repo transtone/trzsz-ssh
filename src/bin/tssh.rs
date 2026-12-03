@@ -106,9 +106,24 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
     };
 
     if args.list_hosts {
-        for host in config.host_names() {
-            println!("{host}");
-        }
+        // Go `execListHosts`: a JSON array of hosts, not plain names.
+        // (Go also dumps a full `Args` object per host; that carries nothing a
+        // caller can use and is left out on purpose.)
+        let hosts = host_items(&config, &args)
+            .into_iter()
+            .map(|item| ListedHost {
+                alias: item.alias,
+                host: item.host,
+                port: item.port.to_string(),
+                user: item.user,
+                identity_file: item.identity_file,
+                proxy_command: item.proxy_command,
+                proxy_jump: item.proxy_jump,
+                remote_command: item.remote_command,
+                group_labels: item.group_labels,
+            })
+            .collect::<Vec<_>>();
+        println!("{}", serde_json::to_string_pretty(&hosts)?);
         return Ok(0);
     }
 
@@ -690,4 +705,27 @@ fn run_control_command(
         let _ = socket;
         anyhow::bail!("control sockets are not supported on this platform yet")
     }
+}
+
+/// One row of `--list-hosts`, in Go's field order (`sshHost` minus `Args`).
+#[derive(serde::Serialize)]
+struct ListedHost {
+    #[serde(rename = "Alias")]
+    alias: String,
+    #[serde(rename = "Host")]
+    host: String,
+    #[serde(rename = "Port")]
+    port: String,
+    #[serde(rename = "User")]
+    user: String,
+    #[serde(rename = "IdentityFile")]
+    identity_file: String,
+    #[serde(rename = "ProxyCommand")]
+    proxy_command: String,
+    #[serde(rename = "ProxyJump")]
+    proxy_jump: String,
+    #[serde(rename = "RemoteCommand")]
+    remote_command: String,
+    #[serde(rename = "GroupLabels")]
+    group_labels: String,
 }

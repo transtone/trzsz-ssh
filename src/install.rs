@@ -85,7 +85,7 @@ pub async fn install(connection: &mut SshConnection, args: &Args, tool: Tool) ->
         None => {
             let url = release_url(tool, &version, &os, &arch);
             println!("Install{}: download {url}", title(tool));
-            let body = http_get(&url)?;
+            let body = http_get_with_progress(&url, title(tool), "download percentage")?;
             extract_tarball(&body, tool, &version, &os, &arch)?
         }
     };
@@ -120,16 +120,116 @@ fn latest_version(tool: Tool) -> Result<String> {
 }
 
 fn http_get(url: &str) -> Result<Vec<u8>> {
+    http_get_with_progress(url, "", "")
+}
+
+/// Go `newToolsProgress` around the download: `[Trzsz] download percentage 42%`
+/// on stderr, rewritten in place and throttled to once a second.
+fn http_get_with_progress(url: &str, tool: &str, what: &str) -> Result<Vec<u8>> {
     let response = ureq::get(url)
         .set("User-Agent", "tssh")
         .call()
         .map_err(|err| anyhow!("request {url}: {err}"))?;
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut body)
-        .with_context(|| format!("read {url}"))?;
+    let total = response
+        .header("Content-Length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut progress = (!tool.is_empty() && total > 0).then(|| Progress::new(tool, what, total));
+    let mut body = Vec::with_capacity(total);
+    let mut reader = response.into_reader();
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .with_context(|| format!("read {url}"))?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..read]);
+        if let Some(progress) = progress.as_mut() {
+            progress.add(read);
+        }
+    }
     Ok(body)
+}
+
+/// Go `toolsProgress`: cyan `[tool] what N%` on one rewritten line, cursor hidden
+/// while it runs and restored when it stops.
+struct Progress {
+    prefix: String,
+    total: usize,
+    current: usize,
+    last: std::time::Instant,
+    finished: bool,
+}
+
+impl Progress {
+    fn new(tool: &str, what: &str, total: usize) -> Self {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        // Go `hideCursor`.
+        let _ = write!(stderr, "\x1b[?25l");
+        let _ = stderr.flush();
+        Self {
+            prefix: format!("[{tool}] {what}"),
+            total,
+            current: 0,
+            last: std::time::Instant::now(),
+            finished: false,
+        }
+    }
+
+    fn add(&mut self, delta: usize) {
+        self.current = (self.current + delta).min(self.total);
+        let complete = self.current >= self.total;
+        // Go redraws on a timer; redrawing on chunks with the same throttle is
+        // what the user sees either way.
+        if !complete && self.last.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        self.last = std::time::Instant::now();
+        self.show();
+        if complete {
+            self.finished = true;
+            self.stop();
+        }
+    }
+
+    fn percentage(&self) -> usize {
+        if self.total == 0 {
+            return 0;
+        }
+        // Go rounds half away from zero.
+        (self.current * 100 + self.total / 2) / self.total
+    }
+
+    fn show(&self) {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = write!(
+            stderr,
+            "\r\x1b[0;36m{} {}%\x1b[0m",
+            self.prefix,
+            self.percentage()
+        );
+        let _ = stderr.flush();
+    }
+
+    fn stop(&mut self) {
+        use std::io::Write;
+        let mut stderr = std::io::stderr();
+        let _ = write!(stderr, "\r\n\x1b[?25h");
+        let _ = stderr.flush();
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        // An early return must not leave the cursor hidden.
+        if !self.finished {
+            self.stop();
+        }
+    }
 }
 
 fn release_url(tool: Tool, version: &str, os: &str, arch: &str) -> String {
@@ -301,11 +401,14 @@ async fn upload(
         .await
         .with_context(|| format!("exec [{command}]"))?;
 
+    // Go `newToolsProgress(name, "upload percentage", ...)`.
+    let mut progress = Progress::new("Install", "upload percentage", archive.len());
     for chunk in archive.chunks(MAX_BUFFER) {
         channel
             .data(chunk)
             .await
             .context("send the installation archive")?;
+        progress.add(chunk.len());
     }
     channel.eof().await.context("close the archive stream")?;
 
@@ -522,5 +625,36 @@ mod tests {
         let found = extract_tarball(&good, Tool::Trzsz, "1.2.3", "linux", "x86_64").unwrap();
         assert_eq!(found.len(), 2);
         let _ = archive;
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn the_percentage_rounds_like_go() {
+        let mut progress = Progress::new("Trzsz", "upload percentage", 3);
+        progress.current = 1;
+        assert_eq!(progress.percentage(), 33);
+        progress.current = 2;
+        assert_eq!(progress.percentage(), 67);
+        progress.current = 3;
+        assert_eq!(progress.percentage(), 100);
+        progress.current = 4;
+        assert_eq!(progress.percentage(), 133);
+        // A zero total can happen when the length is unknown; no division blowup.
+        let empty = Progress::new("Trzsz", "download percentage", 0);
+        assert_eq!(empty.percentage(), 0);
+    }
+
+    #[test]
+    fn adding_steps_stops_at_the_total() {
+        let mut progress = Progress::new("Trzsz", "download percentage", 10);
+        progress.finished = true; // keep the test off the terminal
+        progress.add(4);
+        assert_eq!(progress.current, 4);
+        progress.add(100);
+        assert_eq!(progress.current, 10);
     }
 }

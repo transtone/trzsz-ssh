@@ -2857,6 +2857,7 @@ dependencies = [
  "regex-lite",
  "russh",
  "russh-keys",
+ "serde",
  "serde_json",
  "sha1",
  "shlex",
