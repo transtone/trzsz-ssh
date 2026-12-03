@@ -35,6 +35,8 @@ pub struct SessionOptions {
     pub subsystem: bool,
     /// `Expect*` interactions, run once the shell has started.
     pub expect: Option<crate::expect::ExpectConfig>,
+    /// What `%h`, `%p`, `%{name}` and friends expand to inside `Expect*`.
+    pub expect_tokens: crate::tokens::Tokens,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
     pub upload_files: Vec<String>,
     /// `--download-path`: where received files go.
@@ -154,7 +156,7 @@ pub async fn run(
     // Go xecExpectInteractions: answer the login prompts before the session
     // takes over the terminal.
     if let Some(expect) = options.expect.clone() {
-        crate::expect::run(&mut connection.channel, &expect).await;
+        crate::expect::run(&mut connection.channel, &expect, &options.expect_tokens).await;
     }
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();

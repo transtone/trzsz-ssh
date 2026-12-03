@@ -222,15 +222,39 @@ fn case_sends(lookup_all: &mut impl FnMut(&str) -> Vec<String>, index: usize) ->
 }
 
 /// Runs the interaction against an already started shell/subsystem.
-pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &ExpectConfig) {
+pub async fn run(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    config: &ExpectConfig,
+    tokens: &crate::tokens::Tokens,
+) {
     if std::env::var("TRZSZ_DEBUG").is_ok() {
         eprintln!("tssh: expect running {} step(s)", config.steps.len());
     }
+    // Go `e.captures`: filled by `ExpectRegex*`, read by `%{name}` tokens.
+    let mut captures: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut capture_count = 0usize;
     let deadline =
         (!config.timeout.is_zero()).then(|| tokio::time::Instant::now() + config.timeout);
     for (index, step) in config.steps.iter().enumerate() {
         let number = index + 1;
-        let compiled = match compile(step) {
+        // Go `expandTokensForRegex`: `%h` and friends inside `ExpectRegex`.
+        let step = match &step.regex {
+            Some(regex) => {
+                let expanded = match tokens.expand(regex, &captures) {
+                    Ok(expanded) => expanded,
+                    Err(err) => {
+                        eprintln!("tssh: expect {number}: expand regex [{regex}] failed: {err}");
+                        regex.clone()
+                    }
+                };
+                Step {
+                    regex: Some(expanded),
+                    ..step.clone()
+                }
+            }
+            None => step.clone(),
+        };
+        let compiled = match compile(&step) {
             Ok(compiled) => compiled,
             Err(err) => {
                 eprintln!("tssh: expect {number}: {err}");
@@ -289,10 +313,11 @@ pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &Expe
                 if std::env::var("TRZSZ_DEBUG").is_ok() {
                     eprintln!("tssh: expect case match: {}", case.pattern);
                 }
-                send_input(channel, &case.send, config, buffer).await;
+                send_input(channel, &case.send, config, buffer, tokens, &captures).await;
                 buffer.clear();
             }
-            if compiled.matches(&raw, &escaped) {
+            if let Some(found) = compiled.matches(&raw, &escaped) {
+                assign_captures(&compiled, found, &mut captures, &mut capture_count);
                 break true;
             }
         };
@@ -301,7 +326,7 @@ pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &Expe
         }
         match &step.send {
             // Go passes the escaped output so far as the OTP command's `%q`.
-            Some(send) => send_input(channel, send, config, &escaped).await,
+            Some(send) => send_input(channel, send, config, &escaped, tokens, &captures).await,
             None => eprintln!("tssh: expect {number} matched but sends nothing"),
         }
     }
@@ -314,13 +339,51 @@ struct Compiled {
 }
 
 impl Compiled {
-    fn matches(&self, raw: &[u8], escaped: &str) -> bool {
+    /// The capture groups that matched, numbered as the regex numbers them
+    /// (group 0 is the whole match and is skipped).
+    fn matches(&self, raw: &[u8], escaped: &str) -> Option<Vec<(usize, String)>> {
         if let Some(regex) = &self.regex {
-            return regex.is_match(&String::from_utf8_lossy(raw));
+            // Regexes match the raw bytes, so borrow a lossy view for the call.
+            let text = String::from_utf8_lossy(raw);
+            let found = regex.captures(&text)?;
+            let mut groups = Vec::new();
+            for (group, value) in found.iter().enumerate().skip(1) {
+                if let Some(value) = value {
+                    groups.push((group, value.as_str().to_string()));
+                }
+            }
+            return Some(groups);
         }
         match &self.glob {
-            Some(glob) => glob.is_match(escaped),
-            None => false,
+            Some(glob) if glob.is_match(escaped) => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    fn capture_name(&self, group: usize) -> Option<&str> {
+        self.regex
+            .as_ref()
+            .and_then(|regex| regex.capture_names().nth(group))
+            .flatten()
+    }
+}
+
+/// Go `saveCaptures`: numbered captures keep counting across steps and are
+/// never overwritten; a named capture may be replaced by a later match.
+fn assign_captures(
+    compiled: &Compiled,
+    found: Vec<(usize, String)>,
+    captures: &mut std::collections::HashMap<String, String>,
+    capture_count: &mut usize,
+) {
+    for (group, value) in found {
+        *capture_count += 1;
+        captures.insert(capture_count.to_string(), value.clone());
+        if let Some(name) = compiled.capture_name(group) {
+            if captures.contains_key(name) {
+                eprintln!("tssh: expect capture name [{name}] overwritten");
+            }
+            captures.insert(name.to_string(), value);
         }
     }
 }
@@ -384,6 +447,8 @@ async fn send_input(
     send: &Send,
     config: &ExpectConfig,
     question: &str,
+    tokens: &crate::tokens::Tokens,
+    captures: &std::collections::HashMap<String, String>,
 ) {
     match send {
         Send::Pass(secret) => send_pass(channel, secret, config).await,
@@ -400,7 +465,15 @@ async fn send_input(
             send_pass(channel, &code, config).await;
         }
         Send::Text(text) => {
-            for (index, part) in decode_text(text).into_iter().enumerate() {
+            // Go `newSendText`: tokens and captures first, then the escapes.
+            let expanded = match tokens.expand(text, captures) {
+                Ok(expanded) => expanded,
+                Err(err) => {
+                    eprintln!("tssh: expand send text [{text}] failed: {err}");
+                    text.clone()
+                }
+            };
+            for (index, part) in decode_text(&expanded).into_iter().enumerate() {
                 if index > 0 {
                     tokio::time::sleep(config.sleep).await;
                 }
@@ -639,8 +712,8 @@ mod tests {
         )
         .expect("config");
         let compiled = compile(&config.steps[0]).expect("compile");
-        assert!(compiled.matches(b"Password:", "Password:"));
-        assert!(!compiled.matches(b"nope", "nope"));
+        assert!(compiled.matches(b"Password:", "Password:").is_some());
+        assert!(compiled.matches(b"nope", "nope").is_none());
     }
 }
 
@@ -754,5 +827,73 @@ mod sender_tests {
             otp_command_output("echo %q", "Password:")
         };
         assert_eq!(output, "Password:");
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn compiled(regex: &str) -> Compiled {
+        compile(&Step {
+            pattern: None,
+            regex: Some(regex.to_string()),
+            send: None,
+            case_sends: Vec::new(),
+        })
+        .expect("compile")
+    }
+
+    /// `%{1}` / `%{name}` feed later sends, Go's `expandTokensWithCaptures`.
+    #[test]
+    fn captures_are_numbered_and_named() {
+        let matcher = compiled(r"user (\S+) from (?P<host>\S+)");
+        let found = matcher
+            .matches(b"user alice from web01", "")
+            .expect("match");
+        let mut captures = HashMap::new();
+        let mut count = 0;
+        assign_captures(&matcher, found, &mut captures, &mut count);
+
+        assert_eq!(count, 2);
+        assert_eq!(captures.get("1").map(String::as_str), Some("alice"));
+        assert_eq!(captures.get("2").map(String::as_str), Some("web01"));
+        assert_eq!(captures.get("host").map(String::as_str), Some("web01"));
+
+        let tokens = crate::tokens::Tokens::default();
+        assert_eq!(
+            tokens.expand("%{1}@%{host}", &captures).unwrap(),
+            "alice@web01"
+        );
+    }
+
+    /// A second match keeps counting numbers, and overwrites the name.
+    #[test]
+    fn numbering_continues_across_steps() {
+        let matcher = compiled(r"code (\d+)");
+        let mut captures = HashMap::new();
+        let mut count = 0;
+        for input in [b"code 111".as_slice(), b"code 222".as_slice()] {
+            let found = matcher.matches(input, "").expect("match");
+            assign_captures(&matcher, found, &mut captures, &mut count);
+        }
+        assert_eq!(count, 2);
+        assert_eq!(captures.get("1").map(String::as_str), Some("111"));
+        assert_eq!(captures.get("2").map(String::as_str), Some("222"));
+    }
+
+    #[test]
+    fn a_glob_step_has_no_captures() {
+        let matcher = compiled("nope").glob;
+        assert!(matcher.is_none());
+        let matcher = compile(&Step {
+            pattern: Some("*assword:*".into()),
+            regex: None,
+            send: None,
+            case_sends: Vec::new(),
+        })
+        .expect("compile");
+        assert_eq!(matcher.matches(b"ok", "Password:"), Some(Vec::new()));
     }
 }

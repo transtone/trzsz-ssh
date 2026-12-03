@@ -256,6 +256,23 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
                     |key| config.ex_option(&destination, &args, key),
                     |key| config.ex_options(&destination, &args, key),
                 ),
+                expect_tokens: tssh::tokens::Tokens {
+                    host: host.host_name.clone(),
+                    port: host.port,
+                    user: host.user.clone(),
+                    destination: destination.clone(),
+                    host_key_alias: config
+                        .ex_option(&destination, &args, "HostKeyAlias")
+                        .filter(|value| !value.is_empty()),
+                    // `%j` is the nearest jump host, the last one dialled first.
+                    jump_host: host
+                        .proxy_jump
+                        .as_deref()
+                        .and_then(|jump| jump.split(',').next())
+                        .map(str::trim)
+                        .filter(|hop| !hop.is_empty())
+                        .map(str::to_string),
+                },
                 // `-X` and `ForwardX11 yes` both turn forwarding on; `-Y` is
                 // trusted forwarding, and `ForwardX11Trusted` decides otherwise.
                 x11_forward: (args.x11_forward

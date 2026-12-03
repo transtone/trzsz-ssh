@@ -677,6 +677,11 @@ fn unsupported(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
 }
 
 fn current_user() -> Option<String> {
+    current_user_name()
+}
+
+/// The login name of whoever runs us (`%u`, and the `User` default).
+pub fn current_user_name() -> Option<String> {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .ok()
@@ -770,31 +775,16 @@ fn expand_tokens(
     destination: &str,
     host_key_alias: Option<&str>,
 ) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut chars = path.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '%' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('%') => out.push('%'),
-            Some('d') => out.push_str(&dirs::home_dir().unwrap_or_default().to_string_lossy()),
-            Some('h') => out.push_str(host),
-            Some('p') => out.push_str(&port.to_string()),
-            Some('r') => out.push_str(user),
-            Some('u') => out.push_str(&current_user().unwrap_or_default()),
-            Some('n') => out.push_str(destination),
-            Some('k') => out.push_str(host_key_alias.unwrap_or(destination)),
-            // Unknown tokens pass through, like ssh does.
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
-    }
-    out
+    let tokens = crate::tokens::Tokens {
+        host: host.to_string(),
+        port,
+        user: user.to_string(),
+        destination: destination.to_string(),
+        host_key_alias: host_key_alias.map(str::to_string),
+        jump_host: None,
+    };
+    // Unknown tokens stay literal, like OpenSSH.
+    tokens.expand_lenient(path, &std::collections::HashMap::new())
 }
 
 /// `ServerAliveInterval` seconds from the extended config, then the main one.
