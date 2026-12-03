@@ -315,6 +315,7 @@ pub async fn run(
     let handle = connection.handle;
     let mut exit_status: Option<u32> = None;
     let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
 
     // The `~` console can ask for a disconnect from inside the input reader:
     // a blocking channel for the menu, a tokio one for the session loop.
@@ -375,7 +376,16 @@ pub async fn run(
                     shell_sent = None;
                 }
                 match message {
-                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {                        keepalive_state.touch();
+                    // Go `forwardOutput`: the server's stdout goes through the trzsz
+                    // filter to our stdout, its stderr straight to ours — so
+                    // `tssh -T host cmd 2>/dev/null` behaves like ssh.
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        keepalive_state.touch();
+                        let _ = stderr.write_all(&data);
+                        let _ = stderr.flush();
+                    }
+                    Some(ChannelMsg::Data { data }) => {
+                        keepalive_state.touch();
                         // The filter loop can stop on its own; never let that
                         // freeze the session — fall back to pass-through.
                         if filter.as_ref().is_some_and(|pump| !pump.alive()) {

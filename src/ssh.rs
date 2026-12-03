@@ -67,6 +67,8 @@ pub struct ConnectOptions {
     /// `-4` / `-6`: only keep addresses of that family.
     pub ipv4_only: bool,
     pub ipv6_only: bool,
+    /// The known_hosts files the verification and learning use.
+    pub known_hosts: Vec<std::path::PathBuf>,
     /// The session owns the keep-alive task (Go semantics), so russh must not
     /// send its own; the `-N` path has no session and keeps russh's.
     pub keepalive_by_session: bool,
@@ -101,6 +103,8 @@ impl ConnectOptions {
             dns: host.dns.clone(),
             ipv4_only: host.ipv4_only,
             ipv6_only: host.ipv6_only,
+            // Filled by the caller: it needs the config file and the alias.
+            known_hosts: Vec::new(),
             keepalive_by_session: true,
         }
     }
@@ -112,6 +116,8 @@ pub struct ClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
+    /// `UserKnownHostsFile` / `GlobalKnownHostsFile`, resolved once.
+    known_hosts: Vec<std::path::PathBuf>,
     /// Targets for the `-R` forwards, keyed by what the server bound.
     remote_forwards: Arc<crate::forward::RemoteForwards>,
 }
@@ -193,9 +199,9 @@ impl client::Handler for ClientHandler {
         server_public_key: &PublicKey,
     ) -> Result<bool, Self::Error> {
         let (host, port) = (self.host.clone(), self.port);
-        match keys::check_known_hosts(&host, port, server_public_key) {
-            Ok(true) => Ok(true),
-            Ok(false) => match self.policy {
+        match crate::knownhosts::check(&host, port, server_public_key, &self.known_hosts) {
+            crate::knownhosts::KnownHost::Known => Ok(true),
+            crate::knownhosts::KnownHost::Unknown => match self.policy {
                 HostKeyPolicy::Yes => Err(anyhow!(
                     "host key verification failed for {host}:{port}: unknown key \
                      and StrictHostKeyChecking=yes"
@@ -206,15 +212,15 @@ impl client::Handler for ClientHandler {
                         "Warning: Permanently added '[{host}]:{port}' ({}) to the list of known hosts.",
                         server_public_key.algorithm()
                     );
-                    let _ = keys::known_hosts::learn_known_hosts(&host, port, server_public_key);
+                    crate::knownhosts::learn(&host, port, server_public_key, &self.known_hosts);
                     Ok(true)
                 }
             },
-            Err(keys::Error::KeyChanged { line }) => Err(anyhow!(
+            crate::knownhosts::KnownHost::Changed { path, line } => Err(anyhow!(
                 "host key verification failed for {host}:{port}: the key changed \
-                 (known_hosts line {line}); remove that line to trust the new key"
+                 ({} line {line}); remove that line to trust the new key",
+                path.display()
             )),
-            Err(err) => Err(anyhow!("check known_hosts failed: {err}")),
         }
     }
 }
@@ -350,6 +356,7 @@ fn handler_for(
         host: target.host.clone(),
         port: target.port,
         policy: target.host_key_policy,
+        known_hosts: target.known_hosts.clone(),
         remote_forwards: Arc::clone(remote_forwards),
     }
 }
@@ -1037,6 +1044,7 @@ mod algorithm_tests {
             dns: None,
             ipv4_only: false,
             ipv6_only: false,
+            known_hosts: Vec::new(),
             cipher_spec: Some("+aes128-ctr".to_string()),
             kex_spec: None,
             keepalive_by_session: true,
@@ -1095,6 +1103,7 @@ mod certificate_tests {
             dns: None,
             ipv4_only: false,
             ipv6_only: false,
+            known_hosts: Vec::new(),
             cipher_spec: None,
             kex_spec: None,
             keepalive_by_session: true,

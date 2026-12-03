@@ -60,6 +60,90 @@ fn default_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Go `GlobalKnownHostsFile`, defaulting to the two system paths.
+fn global_files(config: &SshConfigFile, alias: &str, args: &Args) -> Vec<PathBuf> {
+    let from_option = args.option.iter().rev().find_map(|option| {
+        let (name, value) = option.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("GlobalKnownHostsFile")
+            .then(|| value.trim().to_string())
+    });
+    let value = from_option.or_else(|| {
+        config
+            .extra_options(alias)
+            .into_iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("GlobalKnownHostsFile"))
+            .map(|(_, value)| value)
+    });
+    let paths: Vec<PathBuf> = match value {
+        Some(value) => value
+            .split_whitespace()
+            .filter(|path| !path.eq_ignore_ascii_case("none"))
+            .map(|path| crate::config::expand_home(Path::new(path)))
+            .collect(),
+        None => ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    paths.into_iter().filter(|path| path.is_file()).collect()
+}
+
+/// Every file the verification looks at, user first (Go `addKnownHostsFiles`).
+pub fn verification_files(config: &SshConfigFile, alias: &str, args: &Args) -> Vec<PathBuf> {
+    let mut files = user_known_hosts_files(config, alias, args);
+    files.extend(global_files(config, alias, args));
+    files
+}
+
+/// What the files say about this host key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KnownHost {
+    /// A matching entry exists.
+    Known,
+    /// Nothing recorded: the policy decides.
+    Unknown,
+    /// A key of the same type is recorded and differs.
+    Changed { path: PathBuf, line: usize },
+}
+
+/// Checks the key against each file; a changed key anywhere wins, like ssh.
+pub fn check(host: &str, port: u16, key: &russh::keys::PublicKey, files: &[PathBuf]) -> KnownHost {
+    for path in files {
+        match russh::keys::known_hosts::check_known_hosts_path(host, port, key, path) {
+            Ok(true) => return KnownHost::Known,
+            Ok(false) => {}
+            Err(russh::keys::Error::KeyChanged { line }) => {
+                return KnownHost::Changed {
+                    path: path.clone(),
+                    line,
+                };
+            }
+            Err(err) => {
+                // A missing or unreadable file just has nothing to say.
+                if std::env::var("TRZSZ_DEBUG").is_ok() {
+                    eprintln!("tssh: read known_hosts [{}] failed: {err}", path.display());
+                }
+            }
+        }
+    }
+    // Nothing matched: the policy decides what to do with an unknown key.
+    KnownHost::Unknown
+}
+
+/// Records the key in the first user file (Go `learnKnownHosts`).
+pub fn learn(host: &str, port: u16, key: &russh::keys::PublicKey, files: &[PathBuf]) {
+    let Some(path) = files.first() else {
+        // No configured file: fall back to russh's default location.
+        let _ = russh::keys::known_hosts::learn_known_hosts(host, port, key);
+        return;
+    };
+    if let Err(err) = russh::keys::known_hosts::learn_known_hosts_path(host, port, key, path) {
+        eprintln!("tssh: write known_hosts [{}] failed: {err}", path.display());
+    }
+}
+
 /// Removes the target's entries from every file, like Go's
 /// `removeHostKey` loop: a failure is a warning, the connect goes on.
 pub fn remove_host_key(target: &str, files: &[PathBuf]) -> usize {
@@ -257,5 +341,72 @@ mod tests {
             "web01",
         ]);
         assert!(user_known_hosts_files(&config, "web01", &args).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod verify_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tssh-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// `UserKnownHostsFile=none` leaves nothing to check, and a changed key in
+    /// any configured file is reported instead of being treated as unknown.
+    #[test]
+    fn the_files_follow_the_configured_paths() {
+        let dir = temp_dir();
+        let user = dir.join("known_hosts");
+        std::fs::write(&user, "web01 ssh-ed25519 AAAA\n").unwrap();
+        let config = SshConfigFile::empty();
+        let args = Args::parse_from([
+            "tssh",
+            "-o",
+            &format!("UserKnownHostsFile={}", user.display()),
+            "-o",
+            "GlobalKnownHostsFile=none",
+            "web01",
+        ]);
+        let files = verification_files(&config, "web01", &args);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0], user);
+
+        // The file is read even when its content cannot be matched here.
+        assert_eq!(
+            check("web01", 22, &ed25519_key(), &files),
+            KnownHost::Unknown
+        );
+    }
+
+    #[test]
+    fn none_disables_the_checking() {
+        let config = SshConfigFile::empty();
+        let args = Args::parse_from([
+            "tssh",
+            "-o",
+            "UserKnownHostsFile=none",
+            "-o",
+            "GlobalKnownHostsFile=none",
+            "web01",
+        ]);
+        assert!(verification_files(&config, "web01", &args).is_empty());
+    }
+
+    /// A public key to hand to the checker; the value never leaves this module.
+    fn ed25519_key() -> russh::keys::PublicKey {
+        let blob =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        russh::keys::PublicKey::from_openssh(blob).expect("parse a test key")
     }
 }

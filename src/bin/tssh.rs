@@ -200,12 +200,15 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
         }
     }
 
-    let policy = host_key_policy(&args);
+    let policy = host_key_policy(&config, &host.alias, &args);
     // Go `--remove-host-key`: clean the entry first, so a re-keyed server is not
     // rejected by the check below.
     let target = tssh::knownhosts::normalize(&host.host_name, host.port);
     tssh::knownhosts::remove_requested(&args, &config, &host.alias, &target)?;
     let mut options = ConnectOptions::from_resolved(&host, policy);
+    // `-o UserKnownHostsFile` / `GlobalKnownHostsFile`, resolved once for both
+    // verification and learning.
+    options.known_hosts = tssh::knownhosts::verification_files(&config, &host.alias, &args);
     // `-N` never starts a session, so russh keeps the keep-alive there.
     options.keepalive_by_session = !args.no_command;
     let command = command_line(&args, &host)?;
@@ -611,7 +614,9 @@ fn title_shows_destination(config: &tssh::userconf::UserConfig) -> bool {
 }
 
 /// `-o StrictHostKeyChecking=...`, defaulting to accept-new like OpenSSH 8+.
-fn host_key_policy(args: &Args) -> HostKeyPolicy {
+/// Go `getOptionConfig` for `StrictHostKeyChecking`: `-o` first, then the config
+/// (`yes` blocks unknown keys, `no` accepts anything, `ask`/`accept-new` add).
+fn host_key_policy(config: &SshConfigFile, alias: &str, args: &Args) -> HostKeyPolicy {
     for option in &args.option {
         if let Some((key, value)) = option.split_once('=')
             && key.trim().eq_ignore_ascii_case("StrictHostKeyChecking")
@@ -619,6 +624,11 @@ fn host_key_policy(args: &Args) -> HostKeyPolicy {
         {
             return policy;
         }
+    }
+    if let Some(value) = config.ex_option(alias, args, "StrictHostKeyChecking")
+        && let Some(policy) = HostKeyPolicy::parse(&value)
+    {
+        return policy;
     }
     HostKeyPolicy::AcceptNew
 }
