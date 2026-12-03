@@ -159,6 +159,10 @@ fn run(args: Args) -> anyhow::Result<i32> {
     }
 
     let policy = host_key_policy(&args);
+    // Go `--remove-host-key`: clean the entry first, so a re-keyed server is not
+    // rejected by the check below.
+    let target = tssh::knownhosts::normalize(&host.host_name, host.port);
+    tssh::knownhosts::remove_requested(&args, &config, &host.alias, &target)?;
     let mut options = ConnectOptions::from_resolved(&host, policy);
     // `-N` never starts a session, so russh keeps the keep-alive there.
     options.keepalive_by_session = !args.no_command;

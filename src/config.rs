@@ -1,7 +1,7 @@
 //! `~/.ssh/config` resolution: parse it with `ssh2-config`, then apply the
 //! command line (`-p`, `-l`, `-i`, `-o key=value`) on top, the way `ssh` does.
 
-use std::io::BufReader;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow};
@@ -795,7 +795,7 @@ pub fn parse_ssh_time(text: &str) -> Result<u32> {
 
 /// Collects `#!! key value` lines with the `Host` patterns they follow.
 fn parse_ext_values(path: &Path) -> Vec<ExtValue> {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = read_config_text(path) else {
         return Vec::new();
     };
     let mut values = Vec::new();
@@ -848,17 +848,114 @@ fn host_matches(pattern: &str, alias: &str) -> bool {
 
 /// Parses one ssh_config file, tolerating keys meant for OpenSSH.
 fn parse_config_file(path: &Path) -> Result<ssh2_config::SshConfig> {
-    let mut reader = BufReader::new(
-        std::fs::File::open(path)
-            .with_context(|| format!("open config file [{}]", path.display()))?,
-    );
+    let text = read_config_text(path)?;
     ssh2_config::SshConfig::default()
         .parse(
-            &mut reader,
+            &mut Cursor::new(text),
             ssh2_config::ParseRule::ALLOW_UNKNOWN_FIELDS
                 | ssh2_config::ParseRule::ALLOW_UNSUPPORTED_FIELDS,
         )
         .map_err(|e| anyhow!("parse config file [{}]: {e}", path.display()))
+}
+
+/// OpenSSH caps `Include` nesting; a cycle would otherwise never end.
+const MAX_INCLUDE_DEPTH: usize = 16;
+
+/// Reads an ssh_config file with every `Include` spliced in place, so included
+/// `Host` blocks land where the directive was written (ssh_config(5)).
+fn read_config_text(path: &Path) -> Result<String> {
+    let mut out = String::new();
+    expand_config_file(path, 0, &mut out)?;
+    Ok(out)
+}
+
+fn expand_config_file(path: &Path, depth: usize, out: &mut String) -> Result<()> {
+    if depth > MAX_INCLUDE_DEPTH {
+        anyhow::bail!("Include nesting is too deep at [{}]", path.display());
+    }
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("open config file [{}]", path.display()))?;
+    let dir = path.parent().map(Path::to_path_buf);
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let (keyword, rest) = match trimmed.split_once(char::is_whitespace) {
+            Some(parts) => parts,
+            None => {
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+        };
+        if !keyword.eq_ignore_ascii_case("include") {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        for pattern in rest.split_whitespace() {
+            let expanded = include_path(pattern, dir.as_deref());
+            let globbed = expanded.to_string_lossy().contains(['*', '?']);
+            for file in include_matches(&expanded) {
+                expand_config_file(&file, depth + 1, out)?;
+            }
+            if !globbed && !expanded.exists() {
+                // OpenSSH fails on a missing literal file; a glob that matches
+                // nothing is silently skipped.
+                anyhow::bail!("Include file [{}] not found", expanded.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `Include` paths: `~` expands, a relative path is relative to `~/.ssh`,
+/// unlike `ssh -F`, where it is relative to the working directory.
+fn include_path(pattern: &str, dir: Option<&Path>) -> PathBuf {
+    let path = expand_home(Path::new(pattern));
+    if path.is_absolute() {
+        return path;
+    }
+    let base = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => dirs::home_dir().unwrap_or_default().join(".ssh"),
+    };
+    base.join(path)
+}
+
+/// The files a (possibly wildcarded) `Include` pattern names, in a stable order.
+fn include_matches(pattern: &Path) -> Vec<PathBuf> {
+    let Some(name) = pattern
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+    else {
+        return Vec::new();
+    };
+    if !name.contains(['*', '?']) {
+        return pattern
+            .is_file()
+            .then(|| pattern.to_path_buf())
+            .into_iter()
+            .collect();
+    }
+    let Ok(regex) = regex_lite::Regex::new(&format!(
+        "^(?i){}$",
+        crate::expect::wildcard_to_regexp(&name)
+    )) else {
+        return Vec::new();
+    };
+    let Some(parent) = pattern.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| regex.is_match(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    files.sort();
+    files
 }
 
 /// Go `<key>Command`: run the command and take its stdout, trimmed. That is how
@@ -948,5 +1045,87 @@ mod secret_config_tests {
             .with_extra(Some(&extra));
         let host = config.resolve("plain", &Args::default()).expect("resolve");
         assert_eq!(host.password.as_deref(), Some("plain-text"));
+    }
+
+    /// A fresh directory, so `Include` can point at sibling files.
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tssh-include-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn include_splices_host_blocks_in_place() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join("hosts.conf"),
+            "Host included\n    HostName 192.0.2.10\n    User from-include\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config"),
+            "Include hosts.conf\nHost after\n    HostName 192.0.2.11\n",
+        )
+        .unwrap();
+
+        let config = SshConfigFile::load(Some(dir.join("config").to_str().unwrap())).unwrap();
+        let host = config
+            .resolve("included", &Args::default())
+            .expect("resolve included");
+        assert_eq!(host.host_name, "192.0.2.10");
+        assert_eq!(host.user, "from-include");
+        // The main file keeps working around the directive.
+        assert_eq!(
+            config.resolve("after", &Args::default()).unwrap().host_name,
+            "192.0.2.11"
+        );
+    }
+
+    #[test]
+    fn include_takes_a_glob_and_carries_ext_values() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(dir.join("conf.d")).unwrap();
+        std::fs::write(
+            dir.join("conf.d").join("10-a.conf"),
+            "Host globbed\n    HostName 192.0.2.12\n    #!! ExpectCount 2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("config"),
+            "Include conf.d/*.conf\nInclude missing.conf.d/*.conf\n",
+        )
+        .unwrap();
+
+        let config = SshConfigFile::load(Some(dir.join("config").to_str().unwrap())).unwrap();
+        assert_eq!(
+            config
+                .resolve("globbed", &Args::default())
+                .unwrap()
+                .host_name,
+            "192.0.2.12"
+        );
+        assert_eq!(
+            config.ext_value("globbed", "ExpectCount").as_deref(),
+            Some("2")
+        );
+        assert!(config.host_names().contains(&"globbed".to_string()));
+    }
+
+    #[test]
+    fn a_missing_literal_include_is_an_error() {
+        let dir = temp_dir();
+        std::fs::write(dir.join("config"), "Include nope.conf\n").unwrap();
+        let err = match SshConfigFile::load(Some(dir.join("config").to_str().unwrap())) {
+            Ok(_) => panic!("a missing literal Include must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("nope.conf"), "{err}");
     }
 }

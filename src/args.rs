@@ -270,19 +270,14 @@ impl Args {
                 flags.push(name);
             }
         };
-        check(self.gateway, "-g");
         check(self.background, "-f");
         check(self.cipher_spec.is_some(), "-c");
-        check(self.proxy_jump.is_some(), "-J/ProxyJump");
         check(self.control_master, "-M");
         check(self.control_path.is_some(), "-S");
         check(self.control_cmd.is_some(), "-O");
         check(self.reconnect, "--reconnect");
-        check(self.trace_log, "--tracelog");
         check(self.relay, "--relay");
         check(self.client, "--client");
-        check(self.zmodem, "--zmodem");
-        check(self.remove_host_key, "--remove-host-key");
         check(self.dns.is_some(), "--dns");
         check(
             self.udp || self.kcp || self.quic || self.attach,
@@ -290,7 +285,6 @@ impl Args {
         );
         check(self.tsshd_path.is_some(), "--tsshd-path");
         check(self.tsshd_port.is_some(), "--tsshd-port");
-        check(self.new_host, "--new-host");
         flags
     }
 }
@@ -345,6 +339,20 @@ mod tests {
         let args = Args::parse_from(["tssh", "-L", "8080:localhost:80", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-N", "-D", "1080", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        // -g/-J/--zmodem/--new-host are wired up too; only really unfinished
+        // flags may refuse to run.
+        let args = Args::parse_from(["tssh", "-g", "-L", "8080:localhost:80", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "-J", "jump1,jump2", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "--zmodem", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "--new-host"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "--tracelog", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "--remove-host-key", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-M", "web01"]);
         assert_eq!(args.unimplemented_flags(), vec!["-M"]);

@@ -25,12 +25,12 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 |---|---|---|---|
 | CLI 参数 | `args.go` (166)、`cmd/tssh/main.go` (39) | ✅ ssh 兼容参数 + tssh 扩展都能解析；未实现的参数明确报错 | `src/args.rs`、`src/bin/tssh.rs` |
 | 版本 | `version.go` (83) | ✅ | `src/version.rs` |
-| ssh_config | `config.go` (857)、`effective_config.go` (132) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i`；详情面板展示该主机实际声明的选项。**缺 `Include`、`Match`、`CanonicalizeHostname`、证书文件** | `src/config.rs` |
+| ssh_config | `config.go` (857)、`effective_config.go` (132) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i`；**`Include`**（按 OpenSSH 语义原地拼接：`~`、相对 `~/.ssh`、通配、嵌套深度上限，`#!!` 扩展行一并生效）；详情面板展示该主机实际声明的选项。**缺 `Match`、`CanonicalizeHostname`、证书文件**（`UseOpenSSHConfig` 打开时 `ssh -G` 已覆盖前三项） | `src/config.rs` |
 | `~/.tssh.conf` | `config.go` 的一部分、`tokens.go` (256)、`env.go` (148) | 🟡 已解析并接线：`Language`、`ConfigPath`、`PromptPageSize`、`PromptCursorIcon`、`PromptSelectedIcon`、`PromptDetailItems`、`PromptThemeColors`、`DefaultUploadPath`、`DefaultDownloadPath`、`AllowedAutoUploadDirs`、`DragFileUploadCommand`、`ProgressColorPair`、`ZmodemAutoRename`、`SetTerminalTitle`（`yes`/`true` 设目的地、`rtt` 设往返毫秒）、`FuzzyHostSelection`（目的地不像主机但能模糊命中时带着关键词打开选择器）、`PromptDefaultMode=search`、`PromptSearchPointer=pipe`。**`UseOpenSSHConfig`**（跑 `ssh -G -F <config> [-l user] [-p port] <dest>`，用 OpenSSH 自己的解析结果覆盖我方解析：`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`/`ForwardAgent`/`ServerAlive*`/X11 项，`-o` 与专用参数仍优先）。**缺 `CustomDnsServer`（属 DNS/SSHFP 模块）** | `src/userconf.rs` |
 | `~/.ssh/password`（`ExConfigPath`） | `config.go` 的 `getExConfig` / `getSecretConfig` 部分 | 🟡 作为 ssh_config 格式的第二个文件加载，取值优先于主配置：`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`/`ForwardAgent`，以及 `Password`、`PasswordCommand`（命令输出当密码）。**缺 `enc*` 加密密文解码、`--enc-secret` 工具** | `src/config.rs` |
 | 连接 / 登录 | `ssh.go` (408)、`login.go` (853)、`comm.go` (612)、`main.go` (531) | 🟡 TCP、exec/shell/**`-s` 子系统**、pty、resize（unix SIGWINCH / win 轮询）、**`ServerAliveInterval`/`ServerAliveCountMax` 心跳**（`-o` 优先于配置；按 Go 语义只在服务端静默时发送、`ServerAliveAlways` 强制发送、超时以退出码 205 结束）、退出码、`ProxyJump` 链、`ProxyCommand`、`~` 转义控制台、请求被拒时立即报错退出。**缺 `-f` 后台、`--reconnect`、UDP 编排** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs`、`src/escape.rs` |
 | 认证 | `auth_method.go` (470)、`keys.go` (514)、`agent*.go` (211)、`algos.go` (146)、`otp.go` (66)、`krb5.go` (115)、`internal/krb5` (224) | 🟡 `-i`/`~/.ssh/id_*`（多条目 + `%d/%h/%p/%r/%u`）、agent（Unix socket / Windows 命名管道）、**keyboard-interactive（2FA/OTP 提示）**、密码、**`-A`/`ForwardAgent` agent 转发**；只在 key 加密时才问 passphrase。**缺 证书认证、Kerberos(GSSAPI)、Pageant、passphrase 缓存** | `src/ssh.rs` |
-| 主机密钥 | `known_hosts.go` (371) | 🟡 校验 + accept-new 记录 + 变更拒绝。**缺 `--remove-host-key`、hashed 条目、`UpdateHostKeys`、`HostKeyAlias`** | `src/ssh.rs` |
+| 主机密钥 | `known_hosts.go` (371) | 🟡 校验 + accept-new 记录 + 变更拒绝；**`--remove-host-key`**（`-o UserKnownHostsFile` > 配置 > 默认两个路径；明文/通配/`@marker`/`|1|` 哈希条目都能删，原文件另存 `.old`、权限保持）。**缺 `UpdateHostKeys`、`HostKeyAlias`** | `src/ssh.rs`、`src/knownhosts.rs` |
 | 终端控制 | `term_unix.go` (671)、`term_windows.go` (339)、`stdio.go` (237)、`console.go` (227)、`ctrl_unix.go` (415)、`ctrl_windows.go` (56) | 🟡 见下方「终端层逐项对照」 | `src/session.rs`、`src/console.rs`、`src/escape.rs` |
 | 主机选择 TUI | `prompt.go` (644)、`internal/table` (713)、`theme.go` (288)、`lang.go` (105) | 🟡 Go `tiny` 主题对齐：提示行、`alias (host)` 行（`🧨`/`✔`）、详情面板、`/` 搜索、`?` 帮助、i18n、`PromptPageSize`/图标/颜色可配。**缺历史记录、分组标签、`table` 主题、多选与开新窗口** | `src/picker.rs`、`src/i18n.rs` |
 | 端口转发 | `forward.go` (417)、`forward_tcp.go` (339) | ✅ `-L`/`-R`/`-D`(SOCKS5)/`-W`、`-N`、`-n`、`-g`，真实服务器端到端验证 | `src/forward.rs` |
@@ -72,9 +72,14 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 3. ✅ 主机选择列表（Go `tiny` 主题、i18n、`~/.tssh.conf` 外观）
 4. ✅ 端口转发 TCP（`-L/-R/-D/-W`）
 5. 🟡 `~/.tssh.conf` → 只剩 `CustomDnsServer`（依赖 DNS 模块）
-6. ⬜ `--expect`（572 行）
-7. ⬜ tools 子命令（约 1,400 行）
+6. 🟡 `--expect`（检查器 + 发送已就绪，缺 TOTP、`ExpectCaseSend*`、捕获组）
+7. 🟡 tools 子命令（`--list-hosts`/`--enc-secret`/`--install-*`/`--new-host` 都已可用，缺进度条与 TUI 交互）
 8. ✅ X11（424 行）
 9. ⬜ 终端复用与通知（约 1,250 行）
 10. ⬜ Kerberos / OTP / 证书 / agent 转发（约 1,100 行）
 11. ⬜ UDP 加速、attach、mux、DNS（约 4,100 行，最大一块）
+
+## 仍未实现的参数（`src/args.rs` 的 `unimplemented_flags`，带了就报错退出）
+
+`-f`、`-c <cipher>`、`-M/-S/-O`、`--reconnect`、`--relay`、`--client`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
+其余参数都已接线：`-g`、`-J`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。
