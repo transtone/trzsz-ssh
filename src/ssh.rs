@@ -53,6 +53,10 @@ pub struct ConnectOptions {
     pub server_alive_interval: u64,
     /// `ServerAliveCountMax`: unanswered keepalives before giving up.
     pub server_alive_count_max: usize,
+    /// `-c` / `Ciphers` verbatim, `+`/`-`/`^` operator included.
+    pub cipher_spec: Option<String>,
+    /// `KexAlgorithms` verbatim.
+    pub kex_spec: Option<String>,
     /// The session owns the keep-alive task (Go semantics), so russh must not
     /// send its own; the `-N` path has no session and keeps russh's.
     pub keepalive_by_session: bool,
@@ -76,6 +80,8 @@ impl ConnectOptions {
             forward_agent: host.forward_agent.unwrap_or(false),
             server_alive_interval: host.server_alive_interval,
             server_alive_count_max: host.server_alive_count_max,
+            cipher_spec: host.cipher_spec.clone(),
+            kex_spec: host.kex_spec.clone(),
             keepalive_by_session: true,
         }
     }
@@ -220,6 +226,9 @@ impl SshConnection {
         let jumps = jump_targets(options, config_file)?;
 
         let client_config = Arc::new(client::Config {
+            // `-c` / `Ciphers`, `KexAlgorithms`: applied on top of russh's
+            // defaults, the way Go's `setupAlgorithmsConfig` does it.
+            preferred: preferred_algorithms(options)?,
             // `ServerAliveInterval` keepalives, like Go's keep-alive goroutine
             // (minus the RTT title, which needs a timed request of our own).
             keepalive_interval: (options.server_alive_interval > 0
@@ -356,6 +365,103 @@ async fn connect_first(
     )
     .await
     .with_context(|| format!("connect to {}", target_of(target)))
+}
+
+/// Go `modifyAlgorithmList`: `+` appends, `^` prepends, `-` removes (wildcards
+/// allowed), anything else replaces the whole list.
+fn modify_algorithm_list(base: &[String], spec: &str) -> Result<Vec<String>> {
+    let (operator, list) = match spec.chars().next() {
+        Some(op @ ('+' | '-' | '^')) => (op, &spec[1..]),
+        _ => ('=', spec),
+    };
+    let elements: Vec<String> = list
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect();
+
+    let unique = |items: Vec<String>| {
+        let mut seen = std::collections::HashSet::new();
+        items
+            .into_iter()
+            .filter(|item| seen.insert(item.clone()))
+            .collect::<Vec<String>>()
+    };
+
+    Ok(match operator {
+        '+' => {
+            let mut items = base.to_vec();
+            items.extend(elements);
+            unique(items)
+        }
+        '^' => {
+            let mut items = elements;
+            items.extend_from_slice(base);
+            unique(items)
+        }
+        '-' => {
+            if elements.is_empty() {
+                return Ok(base.to_vec());
+            }
+            let pattern = elements
+                .iter()
+                .map(|item| format!("(^{}$)", crate::expect::wildcard_to_regexp(item)))
+                .collect::<Vec<_>>()
+                .join("|");
+            let regex = regex_lite::Regex::new(&pattern)
+                .with_context(|| format!("compile algorithm pattern [{pattern}]"))?;
+            base.iter()
+                .filter(|item| !regex.is_match(item))
+                .cloned()
+                .collect()
+        }
+        _ => elements,
+    })
+}
+
+/// `-c` / `Ciphers` and `KexAlgorithms`, resolved against russh's defaults.
+fn preferred_algorithms(options: &ConnectOptions) -> Result<russh::Preferred> {
+    let mut preferred = russh::Preferred::default();
+
+    if let Some(spec) = options.cipher_spec.as_deref().filter(|s| !s.is_empty()) {
+        let base: Vec<String> = preferred
+            .cipher
+            .iter()
+            .map(|name| name.as_ref().to_string())
+            .collect();
+        let chosen = modify_algorithm_list(&base, spec)?;
+        let mut names = Vec::with_capacity(chosen.len());
+        for name in chosen {
+            let cipher = russh::cipher::Name::try_from(name.as_str())
+                .map_err(|_| anyhow!("unsupported cipher [{name}]"))?;
+            names.push(cipher);
+        }
+        if names.is_empty() {
+            anyhow::bail!("no cipher left after applying [{spec}]");
+        }
+        preferred.cipher = std::borrow::Cow::Owned(names);
+    }
+
+    if let Some(spec) = options.kex_spec.as_deref().filter(|s| !s.is_empty()) {
+        let base: Vec<String> = preferred
+            .kex
+            .iter()
+            .map(|name| name.as_ref().to_string())
+            .collect();
+        let chosen = modify_algorithm_list(&base, spec)?;
+        let mut names = Vec::with_capacity(chosen.len());
+        for name in chosen {
+            let kex = russh::kex::Name::try_from(name.as_str())
+                .map_err(|_| anyhow!("unsupported key exchange [{name}]"))?;
+            names.push(kex);
+        }
+        if names.is_empty() {
+            anyhow::bail!("no key exchange left after applying [{spec}]");
+        }
+        preferred.kex = std::borrow::Cow::Owned(names);
+    }
+
+    Ok(preferred)
 }
 
 /// Expands `ProxyJump` (`user@host:port,user@host:port` or the config's
@@ -712,4 +818,77 @@ fn prompt(text: &str) -> Result<String> {
     write!(stderr, "{text}")?;
     stderr.flush()?;
     rpassword::read_password().context("read password")
+}
+
+#[cfg(test)]
+mod algorithm_tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn operators_build_the_list_like_go() {
+        let base = names(&["aes256-ctr", "aes128-ctr"]);
+        assert_eq!(
+            modify_algorithm_list(&base, "aes192-ctr").unwrap(),
+            names(&["aes192-ctr"])
+        );
+        assert_eq!(
+            modify_algorithm_list(&base, "+aes128-cbc").unwrap(),
+            names(&["aes256-ctr", "aes128-ctr", "aes128-cbc"])
+        );
+        assert_eq!(
+            modify_algorithm_list(&base, "^aes128-cbc").unwrap(),
+            names(&["aes128-cbc", "aes256-ctr", "aes128-ctr"])
+        );
+        assert_eq!(
+            modify_algorithm_list(&base, "-aes*").unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            modify_algorithm_list(&base, "-aes128*").unwrap(),
+            names(&["aes256-ctr"])
+        );
+        // Duplicates are dropped, order of first appearance kept.
+        assert_eq!(
+            modify_algorithm_list(&base, "+aes256-ctr").unwrap(),
+            names(&["aes256-ctr", "aes128-ctr"])
+        );
+    }
+
+    #[test]
+    fn prefers_the_requested_cipher_and_rejects_unknown_ones() {
+        let mut options = ConnectOptions {
+            host: "web01".to_string(),
+            port: 22,
+            user: "dev".to_string(),
+            identity_files: Vec::new(),
+            host_key_policy: HostKeyPolicy::AcceptNew,
+            password: None,
+            proxy_jump: None,
+            proxy_command: None,
+            forward_agent: false,
+            server_alive_interval: 0,
+            server_alive_count_max: 3,
+            cipher_spec: Some("+aes128-ctr".to_string()),
+            kex_spec: None,
+            keepalive_by_session: true,
+        };
+        let preferred = preferred_algorithms(&options).unwrap();
+        assert_eq!(
+            preferred.cipher.last().map(|name| name.as_ref()),
+            Some("aes128-ctr")
+        );
+
+        options.cipher_spec = Some("rot13".to_string());
+        let err = preferred_algorithms(&options).unwrap_err().to_string();
+        assert!(err.contains("unsupported cipher [rot13]"), "{err}");
+
+        options.cipher_spec = None;
+        options.kex_spec = Some("rot13".to_string());
+        let err = preferred_algorithms(&options).unwrap_err().to_string();
+        assert!(err.contains("unsupported key exchange [rot13]"), "{err}");
+    }
 }

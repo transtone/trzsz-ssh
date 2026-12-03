@@ -270,11 +270,9 @@ impl Args {
                 flags.push(name);
             }
         };
-        check(self.cipher_spec.is_some(), "-c");
         check(self.control_master, "-M");
         check(self.control_path.is_some(), "-S");
         check(self.control_cmd.is_some(), "-O");
-        check(self.reconnect, "--reconnect");
         check(self.relay, "--relay");
         check(self.client, "--client");
         check(self.dns.is_some(), "--dns");
@@ -354,6 +352,10 @@ mod tests {
         let args = Args::parse_from(["tssh", "--remove-host-key", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-f", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "--reconnect", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "-c", "+aes128-ctr", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-M", "web01"]);
         assert_eq!(args.unimplemented_flags(), vec!["-M"]);

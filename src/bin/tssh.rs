@@ -152,6 +152,11 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
     if let Some(code) = spawn_background(&args)? {
         return Ok(code);
     }
+
+    // Go `--reconnect`: a tiny supervisor that restarts the child on Enter.
+    if let Some(code) = reconnect_loop(&args, &destination)? {
+        return Ok(code);
+    }
     if args.debug {
         eprintln!("tssh: resolved {}", host.target());
         eprintln!("tssh: identity files {:?}", host.identity_files);
@@ -325,6 +330,98 @@ fn spawn_background(args: &Args) -> anyhow::Result<Option<i32>> {
         .spawn()
         .context("run in background")?;
     Ok(Some(0))
+}
+
+/// Go `runWithReconnect`: run the child with `--reconnect` stripped, then ask
+/// for Enter to run it again. `None` means "carry on in this process".
+fn reconnect_loop(args: &Args, destination: &str) -> anyhow::Result<Option<i32>> {
+    use std::io::IsTerminal;
+    // Go only does this on a real terminal, and the child of `-f` has none.
+    if !args.reconnect || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    let exe = std::env::current_exe().context("locate the tssh executable")?;
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| arg.as_os_str() != "--reconnect")
+        .collect();
+    // The destination may have come from the picker or the fuzzy match, so it is
+    // not always in the original words (Go `replaceOrAppendDest`).
+    match args.destination.as_deref() {
+        Some(original) => match argv.iter().position(|arg| arg == original) {
+            Some(index) => argv[index] = destination.into(),
+            None => argv.push(destination.into()),
+        },
+        None => argv.push(destination.into()),
+    }
+
+    loop {
+        let status = std::process::Command::new(&exe)
+            .args(&argv)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .context("start the session")?
+            .wait()
+            .context("wait for the session")?;
+        let code = if status.success() {
+            0
+        } else {
+            status.code().unwrap_or(1)
+        };
+        if !prompt_restart(code)? {
+            return Ok(Some(0));
+        }
+    }
+}
+
+/// Go `waitForEnter`: Enter restarts, Ctrl-C (or EOF, or a read error) stops.
+fn prompt_restart(code: i32) -> anyhow::Result<bool> {
+    use std::io::Write;
+    let color = if code == 0 { "\x1b[32m" } else { "\x1b[31m" };
+    let mut stdout = std::io::stdout();
+    write!(
+        stdout,
+        "{color}[tssh child process exited with code {code}]\x1b[0m\r\n\
+         Press Enter to restart and log in again, or Ctrl+C to exit.\r\n"
+    )?;
+    stdout.flush()?;
+
+    let _raw = RawMode::enable();
+    read_enter_or_ctrl_c()
+}
+
+/// Raw mode is required to see Ctrl-C as a byte instead of a signal.
+struct RawMode;
+
+impl RawMode {
+    fn enable() -> Self {
+        let _ = crossterm::terminal::enable_raw_mode();
+        Self
+    }
+}
+
+impl Drop for RawMode {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+fn read_enter_or_ctrl_c() -> anyhow::Result<bool> {
+    use std::io::Read;
+    let mut stdin = std::io::stdin();
+    let mut buf = [0u8; 1];
+    loop {
+        match stdin.read(&mut buf) {
+            Ok(0) | Err(_) => return Ok(false),
+            Ok(_) => match buf[0] {
+                b'\r' | b'\n' => return Ok(true),
+                0x03 => return Ok(false),
+                _ => {}
+            },
+        }
+    }
 }
 
 /// `[command [arguments...]]` joined the way `ssh` passes it to the remote shell.

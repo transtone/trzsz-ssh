@@ -30,6 +30,10 @@ pub struct ResolvedHost {
     pub server_alive_count_max: usize,
     /// `ServerAliveAlways yes`: keep sending even while data arrives.
     pub server_alive_always: bool,
+    /// `-c` / `Ciphers` verbatim, operator included (`ssh.rs` applies it).
+    pub cipher_spec: Option<String>,
+    /// `KexAlgorithms` verbatim.
+    pub kex_spec: Option<String>,
     /// X11 forwarding knobs, straight from the config (`-o` applied later).
     pub x11_forward: Option<String>,
     pub x11_trusted: Option<String>,
@@ -313,6 +317,12 @@ impl SshConfigFile {
             .or_else(|| extra.as_ref().and_then(|e| e.port))
             .or(params.port)
             .unwrap_or(22);
+        // Go tokens.go `%k`: the alias when `HostKeyAlias` is set, else the
+        // destination; `%n` is the destination itself.
+        let host_key_alias = from_option("HostKeyAlias")
+            .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "HostKeyAlias")))
+            .or_else(|| unsupported(&params, "HostKeyAlias"))
+            .filter(|value| !value.is_empty());
         let extra_identity = extra
             .as_ref()
             .and_then(|e| e.identity_file.clone())
@@ -327,6 +337,8 @@ impl SshConfigFile {
                             &host_name,
                             port,
                             &user,
+                            destination,
+                            host_key_alias.as_deref(),
                         )))
                     })
                     .collect()
@@ -342,6 +354,8 @@ impl SshConfigFile {
                             &host_name,
                             port,
                             &user,
+                            destination,
+                            host_key_alias.as_deref(),
                         )))
                     })
                     .collect()
@@ -401,6 +415,21 @@ impl SshConfigFile {
                         "yes" | "true" | "on" | "1"
                     )
                 }),
+            // Go `getCiphersConfig`: `-c` first, then the option from the
+            // config. The `+`/`-`/`^` operators are applied in `ssh.rs`.
+            cipher_spec: args
+                .cipher_spec
+                .clone()
+                .or_else(|| from_option("Ciphers"))
+                .or_else(|| {
+                    extra
+                        .as_ref()
+                        .and_then(|e| unsupported(e, "Ciphers"))
+                        .or_else(|| unsupported(&params, "Ciphers"))
+                }),
+            kex_spec: from_option("KexAlgorithms")
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "KexAlgorithms")))
+                .or_else(|| unsupported(&params, "KexAlgorithms")),
             x11_forward: from_option("ForwardX11")
                 .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ForwardX11")))
                 .or_else(|| unsupported(&params, "ForwardX11")),
@@ -666,7 +695,14 @@ pub fn expand_home(path: &Path) -> PathBuf {
 
 /// Expands the `ssh_config` tokens (`%d`, `%h`, `%p`, `%r`, `%u`, `%%`) that may
 /// appear in an `IdentityFile` path.
-fn expand_tokens(path: &str, host: &str, port: u16, user: &str) -> String {
+fn expand_tokens(
+    path: &str,
+    host: &str,
+    port: u16,
+    user: &str,
+    destination: &str,
+    host_key_alias: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(path.len());
     let mut chars = path.chars();
     while let Some(ch) = chars.next() {
@@ -681,6 +717,8 @@ fn expand_tokens(path: &str, host: &str, port: u16, user: &str) -> String {
             Some('p') => out.push_str(&port.to_string()),
             Some('r') => out.push_str(user),
             Some('u') => out.push_str(&current_user().unwrap_or_default()),
+            Some('n') => out.push_str(destination),
+            Some('k') => out.push_str(host_key_alias.unwrap_or(destination)),
             // Unknown tokens pass through, like ssh does.
             Some(other) => {
                 out.push('%');
@@ -1127,5 +1165,36 @@ mod secret_config_tests {
             Err(err) => err,
         };
         assert!(err.to_string().contains("nope.conf"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::*;
+
+    #[test]
+    fn expands_the_go_tokens() {
+        assert_eq!(
+            expand_tokens("id_%r@%h:%p", "web01", 2222, "dev", "alias", None),
+            "id_dev@web01:2222"
+        );
+        // `%n` is the destination, `%k` follows `HostKeyAlias` when set.
+        assert_eq!(
+            expand_tokens("%n", "web01", 22, "dev", "alias", None),
+            "alias"
+        );
+        assert_eq!(
+            expand_tokens("%k", "web01", 22, "dev", "alias", None),
+            "alias"
+        );
+        assert_eq!(
+            expand_tokens("%k", "web01", 22, "dev", "alias", Some("kh")),
+            "kh"
+        );
+        // Unknown tokens and a trailing `%` pass through, like ssh.
+        assert_eq!(
+            expand_tokens("%Z%", "web01", 22, "dev", "alias", None),
+            "%Z%"
+        );
     }
 }
