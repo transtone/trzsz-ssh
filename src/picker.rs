@@ -349,12 +349,41 @@ impl PickerModel {
     }
 }
 
+/// Go `PromptThemeLayout`: how the host list looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    /// Default: one line per host, host in parentheses when it differs.
+    #[default]
+    Tiny,
+    /// One line per host with alias, host and labels in columns, then a gap.
+    Simple,
+    /// Go's `table` theme: a bordered table with a header row.
+    Table,
+}
+
+impl Layout {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "simple" => Self::Simple,
+            "table" => Self::Table,
+            _ => Self::Tiny,
+        }
+    }
+}
+
 /// The picker's look. Go reads these from `~/.tssh.conf`
 /// (`PromptPageSize`, `PromptCursorIcon`, `PromptSelectedIcon`,
 /// `PromptDetailItems`, `PromptThemeColors`) with the `tiny` theme's defaults.
 #[derive(Debug, Clone)]
 pub struct PickerStyle {
     pub page_size: usize,
+    /// `PromptThemeLayout`.
+    pub layout: Layout,
     pub cursor_icon: String,
     pub selected_icon: String,
     /// Which fields the details panel shows, in this order.
@@ -374,6 +403,7 @@ impl Default for PickerStyle {
     fn default() -> Self {
         Self {
             page_size: 10,
+            layout: Layout::Tiny,
             cursor_icon: "🧨".to_string(),
             selected_icon: "✔".to_string(),
             detail_items: Field::ALL.to_vec(),
@@ -390,6 +420,7 @@ impl PickerStyle {
     pub fn from_user_config(config: &crate::userconf::UserConfig) -> Self {
         let mut style = Self {
             page_size: config.page_size(),
+            layout: Layout::parse(config.prompt_theme_layout.as_deref()),
             ..Self::default()
         };
         if let Some(icon) = &config.prompt_cursor_icon {
@@ -518,6 +549,8 @@ pub fn render(
     let reset = "\x1b[0m";
     let faint = style.color("help_tips");
     let mut lines = Vec::new();
+    // Column widths are shared by the `simple` and `table` layouts.
+    let columns = ColumnWidths::measure(model.page_rows(), model);
 
     if model.help() {
         let tint = style.color("shortcuts");
@@ -541,10 +574,22 @@ pub fn render(
         lines.push(format!("{faint}{}{reset}", lang.help_tips()));
     }
 
+    if style.layout == Layout::Table {
+        lines.push(render_table_header(&columns, style));
+    }
+
     for &index in model.page_rows() {
         let item = model.item(index);
         let is_selected = model.is_selected(index);
-        lines.push(render_row(item, is_selected, width, style));
+        match style.layout {
+            Layout::Tiny => lines.push(render_row(item, is_selected, width, style)),
+            Layout::Simple => {
+                lines.push(render_simple_row(item, is_selected, &columns, style));
+                // Go's `simple` template ends each item with an empty line.
+                lines.push(String::new());
+            }
+            Layout::Table => lines.push(render_table_row(item, is_selected, &columns, style)),
+        }
     }
     if model.page_rows().is_empty() {
         lines.push(format!("{faint}{}{reset}", lang.no_match()));
@@ -1195,5 +1240,228 @@ mod tests {
             let visible = plain(std::slice::from_ref(line))[0].chars().count();
             assert!(visible <= 20, "{:?} is {visible} wide", visible);
         }
+    }
+}
+
+/// Column widths for the `simple` and `table` layouts, measured over the rows
+/// currently on screen (Go feeds the same cells through a tabwriter).
+struct ColumnWidths {
+    alias: usize,
+    host: usize,
+    labels: usize,
+}
+
+impl ColumnWidths {
+    fn measure(rows: &[usize], model: &PickerModel) -> Self {
+        // Header words are the minimum, so the table layout lines up.
+        let mut widths = Self {
+            alias: width_of("Alias"),
+            host: width_of("Host Name"),
+            labels: width_of("Group Labels"),
+        };
+        for &index in rows {
+            let item = model.item(index);
+            widths.alias = widths.alias.max(width_of(&item.alias));
+            widths.host = widths.host.max(width_of(&item.host));
+            widths.labels = widths.labels.max(width_of(&item.group_labels));
+        }
+        widths
+    }
+}
+
+fn pad(text: &str, width: usize) -> String {
+    let pad = width.saturating_sub(width_of(text));
+    format!("{text}{}", " ".repeat(pad))
+}
+
+/// Go's `simple` theme: alias, host and labels in columns, one host per line.
+fn render_simple_row(
+    item: &Item,
+    is_selected: bool,
+    columns: &ColumnWidths,
+    style: &PickerStyle,
+) -> String {
+    let reset = "\x1b[0m";
+    let (icon, tick) = selection_marks(item, is_selected, style);
+    let (alias_key, host_key, group_key) = row_color_keys(is_selected);
+    format!(
+        "{icon}{tick}{}{}{reset}  {}{}{reset}  {}{}{reset}",
+        style.color(alias_key),
+        pad(&item.alias, columns.alias),
+        style.color(host_key),
+        pad(&item.host, columns.host),
+        style.color(group_key),
+        item.group_labels,
+    )
+}
+
+/// Go's `table` theme: the same cells, wrapped in a box with a header row.
+fn render_table_row(
+    item: &Item,
+    is_selected: bool,
+    columns: &ColumnWidths,
+    style: &PickerStyle,
+) -> String {
+    let reset = "\x1b[0m";
+    let border = style.color(if is_selected {
+        "selected_border"
+    } else {
+        "default_border"
+    });
+    let (icon, tick) = selection_marks(item, is_selected, style);
+    if is_selected {
+        // The selected row uses its own four colours, all bold in Go's theme.
+        format!(
+            "{border}│{reset} {icon}{tick}{}{}{reset} {border}│{reset} {}{}{reset} {border}│{reset} {}{}{reset} {border}│{reset}",
+            style.color("selected_alias"),
+            pad(&item.alias, columns.alias),
+            style.color("selected_host"),
+            pad(&item.host, columns.host),
+            style.color("selected_group"),
+            pad(&item.group_labels, columns.labels),
+        )
+    } else {
+        format!(
+            "{border}│{reset} {icon}{tick}{}{}{reset} {border}│{reset} {}{}{reset} {border}│{reset} {}{}{reset} {border}│{reset}",
+            style.color("default_alias"),
+            pad(&item.alias, columns.alias),
+            style.color("default_host"),
+            pad(&item.host, columns.host),
+            style.color("default_group"),
+            pad(&item.group_labels, columns.labels),
+        )
+    }
+}
+
+/// The header row of the `table` layout (Go: `"", "Alias", "Host Name", "Group Labels"`).
+fn render_table_header(columns: &ColumnWidths, style: &PickerStyle) -> String {
+    let reset = "\x1b[0m";
+    let border = style.color("default_border");
+    let header = style.color("table_header");
+    format!(
+        "{border}│{reset} {header}{}{reset} {border}│{reset} {header}{}{reset} {border}│{reset} {header}{}{reset} {border}│{reset} {header}{}{reset} {border}│{reset}",
+        pad("", 3),
+        pad("Alias", columns.alias),
+        pad("Host Name", columns.host),
+        pad("Group Labels", columns.labels),
+    )
+}
+
+fn selection_marks(item: &Item, is_selected: bool, style: &PickerStyle) -> (String, String) {
+    let reset = "\x1b[0m";
+    let icon = if is_selected {
+        format!(
+            "{} {} {reset}",
+            style.color("cursor_icon"),
+            style.cursor_icon
+        )
+    } else {
+        "   ".to_string()
+    };
+    let tick = if item.selected {
+        format!(
+            "{}{} {reset}",
+            style.color(if is_selected {
+                "active_selected"
+            } else {
+                "inactive_selected"
+            }),
+            style.selected_icon
+        )
+    } else {
+        "  ".to_string()
+    };
+    (icon, tick)
+}
+
+fn row_color_keys(is_selected: bool) -> (&'static str, &'static str, &'static str) {
+    if is_selected {
+        ("active_alias", "active_host", "active_group")
+    } else {
+        ("inactive_alias", "inactive_host", "inactive_group")
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn items() -> Vec<Item> {
+        let mut first = Item::new("web01");
+        first.host = "192.0.2.5".to_string();
+        first.group_labels = "prod lab".to_string();
+        let mut second = Item::new("db01");
+        second.host = "db01.example.com".to_string();
+        vec![first, second]
+    }
+
+    fn strip(line: &str) -> String {
+        let mut out = String::new();
+        let mut chars = line.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            out.push(ch);
+        }
+        out
+    }
+
+    /// `PromptThemeLayout` picks the renderer; `simple` puts alias, host and
+    /// labels in columns and leaves a blank line after each host.
+    #[test]
+    fn the_simple_layout_lines_up_its_columns() {
+        let style = PickerStyle {
+            layout: Layout::Simple,
+            ..PickerStyle::default()
+        };
+        let model = PickerModel::new(items(), 10);
+        let frame: Vec<String> = render(&model, Lang::English, (100, 30), &style)
+            .iter()
+            .map(|line| strip(line))
+            .collect();
+        // Tips line, then the first host, then its blank spacer line.
+        assert!(frame[1].contains("web01"), "{:?}", frame[1]);
+        assert!(frame[1].contains("192.0.2.5"), "{:?}", frame[1]);
+        assert!(frame[1].contains("prod lab"), "{:?}", frame[1]);
+        assert_eq!(frame[2], "");
+        assert!(frame[3].contains("db01"), "{:?}", frame[3]);
+        assert!(frame[3].contains("db01.example.com"), "{:?}", frame[3]);
+    }
+
+    /// The table layout adds Go's header row above the hosts.
+    #[test]
+    fn the_table_layout_has_a_header_and_borders() {
+        let style = PickerStyle {
+            layout: Layout::Table,
+            ..PickerStyle::default()
+        };
+        let model = PickerModel::new(items(), 10);
+        let frame: Vec<String> = render(&model, Lang::English, (100, 30), &style)
+            .iter()
+            .map(|line| strip(line))
+            .collect();
+        let header = &frame[1];
+        assert!(header.contains("Alias"), "{header}");
+        assert!(header.contains("Host Name"), "{header}");
+        assert!(header.contains("Group Labels"), "{header}");
+        assert!(header.contains('│'), "{header}");
+        // Host rows keep the same borders and show the host even when it differs.
+        assert!(frame[2].contains("192.0.2.5"), "{:?}", frame[2]);
+        assert!(frame[3].contains("db01.example.com"), "{:?}", frame[3]);
+    }
+
+    #[test]
+    fn the_layout_name_is_parsed_like_go() {
+        assert_eq!(Layout::parse(None), Layout::Tiny);
+        assert_eq!(Layout::parse(Some("TINY")), Layout::Tiny);
+        assert_eq!(Layout::parse(Some("simple")), Layout::Simple);
+        assert_eq!(Layout::parse(Some("Table")), Layout::Table);
+        assert_eq!(Layout::parse(Some("nonsense")), Layout::Tiny);
     }
 }
