@@ -40,9 +40,13 @@ pub struct ConnectOptions {
     pub port: u16,
     pub user: String,
     pub identity_files: Vec<PathBuf>,
+    /// `CertificateFile` entries, plus `<key>-cert.pub` per identity file.
+    pub certificate_files: Vec<PathBuf>,
     pub host_key_policy: HostKeyPolicy,
     /// Injected password (tests); otherwise the user is prompted.
     pub password: Option<String>,
+    /// Key passphrase from the config, so no prompt is needed.
+    pub passphrase: Option<String>,
     /// `ProxyJump` list (`user@host:port,...`), nearest hop first.
     pub proxy_jump: Option<String>,
     /// `ProxyCommand` for this hop.
@@ -73,8 +77,14 @@ impl ConnectOptions {
                 .iter()
                 .map(|path| crate::config::expand_home(path))
                 .collect(),
+            certificate_files: host
+                .certificate_files
+                .iter()
+                .map(|path| crate::config::expand_home(path))
+                .collect(),
             host_key_policy,
             password: host.password.clone(),
+            passphrase: host.passphrase.clone(),
             proxy_jump: host.proxy_jump.clone(),
             proxy_command: host.proxy_command.clone(),
             forward_agent: host.forward_agent.unwrap_or(false),
@@ -513,15 +523,9 @@ async fn authenticate(
         let key = match keys::load_secret_key(&path, None) {
             Ok(key) => key,
             Err(keys::Error::KeyIsEncrypted) => {
-                let passphrase = prompt(&format!("Enter passphrase for {}: ", path.display()))?;
-                match keys::load_secret_key(&path, Some(&passphrase)) {
-                    Ok(key) => key,
-                    Err(err) => {
-                        if verbose {
-                            eprintln!("tssh: key {} unusable: {err}", path.display());
-                        }
-                        continue;
-                    }
+                match load_encrypted_key(&path, options, verbose).await {
+                    Some(key) => key,
+                    None => continue,
                 }
             }
             Err(err) => {
@@ -534,7 +538,7 @@ async fn authenticate(
         if verbose {
             eprintln!("tssh: trying key {}", path.display());
         }
-        match publickey(handle, options, key).await? {
+        match publickey(handle, options, key.clone()).await? {
             client::AuthResult::Success => return Ok(()),
             client::AuthResult::Failure {
                 remaining_methods, ..
@@ -547,6 +551,31 @@ async fn authenticate(
                     );
                 }
                 remaining = Some(methods(&remaining_methods));
+            }
+        }
+
+        // Go `appendSignerCerts`: the same key can also speak as a certificate
+        // (`CertificateFile`, and OpenSSH's implicit `<key>-cert.pub`).
+        for cert in certificate_candidates(options, &path) {
+            let certificate = match load_certificate(&cert, &key) {
+                Ok(certificate) => certificate,
+                Err(err) => {
+                    if verbose {
+                        eprintln!("tssh: certificate {} unusable: {err}", cert.display());
+                    }
+                    continue;
+                }
+            };
+            if verbose {
+                eprintln!("tssh: trying certificate {}", cert.display());
+            }
+            match cert_publickey(handle, options, key.clone(), certificate).await? {
+                client::AuthResult::Success => return Ok(()),
+                client::AuthResult::Failure {
+                    remaining_methods, ..
+                } => {
+                    remaining = Some(methods(&remaining_methods));
+                }
             }
         }
     }
@@ -591,6 +620,38 @@ async fn authenticate(
             "password authentication failed (the server still accepts: {})",
             methods(&remaining_methods).join(", ")
         )),
+    }
+}
+
+/// An encrypted key: the configured `Passphrase` is tried first (Go
+/// `getSecretConfig`), and only then is the user asked.
+async fn load_encrypted_key(
+    path: &std::path::Path,
+    options: &ConnectOptions,
+    verbose: bool,
+) -> Option<keys::PrivateKey> {
+    if let Some(passphrase) = &options.passphrase {
+        match keys::load_secret_key(path, Some(passphrase)) {
+            Ok(key) => return Some(key),
+            Err(err) => {
+                if verbose {
+                    eprintln!(
+                        "tssh: passphrase from the config did not open {}: {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    let passphrase = prompt(&format!("Enter passphrase for {}: ", path.display())).ok()?;
+    match keys::load_secret_key(path, Some(&passphrase)) {
+        Ok(key) => Some(key),
+        Err(err) => {
+            if verbose {
+                eprintln!("tssh: key {} unusable: {err}", path.display());
+            }
+            None
+        }
     }
 }
 
@@ -678,6 +739,52 @@ async fn publickey(
         )
         .await
         .context("public key authentication")
+}
+
+/// The certificates to try for one key: the configured `CertificateFile`
+/// entries plus OpenSSH's implicit `<key path>-cert.pub`.
+fn certificate_candidates(options: &ConnectOptions, key: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = options.certificate_files.clone();
+    let implicit = PathBuf::from(format!("{}-cert.pub", key.display()));
+    if !files.contains(&implicit) {
+        files.push(implicit);
+    }
+    files.into_iter().filter(|path| path.is_file()).collect()
+}
+
+/// Reads a `*-cert.pub`, and refuses one that was not issued for this key
+/// (Go gets that check from `ssh.NewCertSigner`).
+fn load_certificate(
+    path: &std::path::Path,
+    key: &keys::PrivateKey,
+) -> Result<keys::ssh_key::Certificate> {
+    let certificate = read_certificate(path)?;
+    if certificate.public_key() != key.public_key().key_data() {
+        anyhow::bail!(
+            "certificate [{}] was not issued for this key",
+            path.display()
+        );
+    }
+    Ok(certificate)
+}
+
+fn read_certificate(path: &std::path::Path) -> Result<keys::ssh_key::Certificate> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read public certificate [{}]", path.display()))?;
+    keys::ssh_key::Certificate::from_openssh(text.trim())
+        .map_err(|err| anyhow!("parse public certificate [{}]: {err}", path.display()))
+}
+
+async fn cert_publickey(
+    handle: &mut Handle<ClientHandler>,
+    options: &ConnectOptions,
+    key: keys::PrivateKey,
+    certificate: keys::ssh_key::Certificate,
+) -> Result<client::AuthResult> {
+    handle
+        .authenticate_openssh_cert(options.user.clone(), Arc::new(key), certificate)
+        .await
+        .context("certificate authentication")
 }
 
 fn methods(set: &russh::MethodSet) -> Vec<String> {
@@ -865,8 +972,10 @@ mod algorithm_tests {
             port: 22,
             user: "dev".to_string(),
             identity_files: Vec::new(),
+            certificate_files: Vec::new(),
             host_key_policy: HostKeyPolicy::AcceptNew,
             password: None,
+            passphrase: None,
             proxy_jump: None,
             proxy_command: None,
             forward_agent: false,
@@ -890,5 +999,57 @@ mod algorithm_tests {
         options.kex_spec = Some("rot13".to_string());
         let err = preferred_algorithms(&options).unwrap_err().to_string();
         assert!(err.contains("unsupported key exchange [rot13]"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+
+    #[test]
+    fn an_implicit_certificate_path_is_tried() {
+        let dir = std::env::temp_dir().join(format!(
+            "tssh-cert-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("id_ed25519");
+        std::fs::write(&key, "not a key").unwrap();
+        let cert = dir.join("id_ed25519-cert.pub");
+        std::fs::write(&cert, "ssh-ed25519-cert-v01@openssh.com AAAA\n").unwrap();
+
+        let mut options = ConnectOptions {
+            host: "web01".to_string(),
+            port: 22,
+            user: "dev".to_string(),
+            identity_files: vec![key.clone()],
+            certificate_files: Vec::new(),
+            host_key_policy: HostKeyPolicy::AcceptNew,
+            password: None,
+            passphrase: None,
+            proxy_jump: None,
+            proxy_command: None,
+            forward_agent: false,
+            server_alive_interval: 0,
+            server_alive_count_max: 3,
+            cipher_spec: None,
+            kex_spec: None,
+            keepalive_by_session: true,
+        };
+        assert_eq!(certificate_candidates(&options, &key), vec![cert.clone()]);
+
+        // A file that is not a certificate is reported, not crashed on.
+        let err = read_certificate(&cert).unwrap_err();
+        assert!(
+            err.to_string().contains("parse public certificate"),
+            "{err}"
+        );
+
+        options.certificate_files = vec![dir.join("missing-cert.pub")];
+        assert_eq!(certificate_candidates(&options, &key), vec![cert]);
     }
 }

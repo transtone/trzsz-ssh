@@ -18,12 +18,16 @@ pub struct ResolvedHost {
     pub user: String,
     pub port: u16,
     pub identity_files: Vec<PathBuf>,
+    /// `CertificateFile`, plus the implicit `<IdentityFile>-cert.pub`.
+    pub certificate_files: Vec<PathBuf>,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
     /// `ForwardAgent yes|no` from the config, when it says anything.
     pub forward_agent: Option<bool>,
     /// `Password` (or `PasswordCommand` output) from the extended config.
     pub password: Option<String>,
+    /// Passphrase for an encrypted key, from the extended config.
+    pub passphrase: Option<String>,
     /// `ServerAliveInterval` in seconds, 0 when the config says nothing.
     pub server_alive_interval: u64,
     /// `ServerAliveCountMax`, russh's default of 3 otherwise.
@@ -175,6 +179,31 @@ impl SshConfigFile {
         })
     }
 
+    /// Go `getAllExOptionConfig`: every value, so repeatable keys
+    /// (`ExpectCaseSendPass1` and friends) keep all their entries. `-o` values
+    /// come first, then the `#!!` lines of the config files.
+    pub fn ex_options(&self, alias: &str, args: &Args, key: &str) -> Vec<String> {
+        let mut values: Vec<String> = args
+            .option
+            .iter()
+            .filter_map(|option| {
+                let (name, value) = option.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case(key)
+                    .then(|| value.trim().to_string())
+            })
+            .collect();
+        for entry in &self.ext {
+            if entry.key.eq_ignore_ascii_case(key) && host_matches(&entry.pattern, alias) {
+                let value = entry.value.trim();
+                if !value.is_empty() {
+                    values.push(value.to_string());
+                }
+            }
+        }
+        values
+    }
+
     /// Every `Host` name in the file, in order, without wildcards.
     pub fn host_names(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -323,6 +352,37 @@ impl SshConfigFile {
             .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "HostKeyAlias")))
             .or_else(|| unsupported(&params, "HostKeyAlias"))
             .filter(|value| !value.is_empty());
+        // `CertificateFile`: `-o` first, then the extended and main config.
+        // OpenSSH's implicit `<IdentityFile>-cert.pub` is added in `ssh.rs`.
+        let certificate_files = from_option("CertificateFile")
+            .or_else(|| {
+                extra
+                    .as_ref()
+                    .and_then(|e| e.certificate_file.as_ref())
+                    .map(|path| path.display().to_string())
+            })
+            .or_else(|| {
+                params
+                    .certificate_file
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+            })
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .map(|path| {
+                        expand_home(Path::new(&expand_tokens(
+                            path,
+                            &host_name,
+                            port,
+                            &user,
+                            destination,
+                            host_key_alias.as_deref(),
+                        )))
+                    })
+                    .collect::<Vec<PathBuf>>()
+            })
+            .unwrap_or_default();
         let extra_identity = extra
             .as_ref()
             .and_then(|e| e.identity_file.clone())
@@ -370,6 +430,7 @@ impl SshConfigFile {
             user,
             port,
             identity_files,
+            certificate_files,
             proxy_jump: overrides
                 .proxy_jump
                 .clone()
@@ -405,6 +466,12 @@ impl SshConfigFile {
                 .as_ref()
                 .and_then(|e| secret_option(e, "Password"))
                 .or_else(|| self.ext_secret(&parsed.host, "Password")),
+            // Go `getSecretConfig(param, "Passphrase")`: the same plain /
+            // enc / Command trio, so an encrypted key need not be prompted for.
+            passphrase: extra
+                .as_ref()
+                .and_then(|e| secret_option(e, "Passphrase"))
+                .or_else(|| self.ext_secret(&parsed.host, "Passphrase")),
             forward_agent: extra
                 .as_ref()
                 .and_then(|e| unsupported(e, "ForwardAgent"))
@@ -1196,5 +1263,58 @@ mod token_tests {
             expand_tokens("%Z%", "web01", 22, "dev", "alias", None),
             "%Z%"
         );
+    }
+}
+
+#[cfg(test)]
+mod passphrase_tests {
+    use super::*;
+
+    fn temp_file(name: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tssh-passphrase-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// Go `getSecretConfig(param, "Passphrase")`: plain, `enc`, or `Command`.
+    #[test]
+    fn a_passphrase_comes_from_the_extended_config() {
+        let encoded = crate::secret::encode(b"open sesame").expect("encode");
+        let main = temp_file("config", "Host locked\n    HostName 192.0.2.20\n");
+        let extra = temp_file(
+            "password",
+            &format!("Host locked\n    encPassphrase {encoded}\n"),
+        );
+        let config = SshConfigFile::load(Some(main.to_str().unwrap()))
+            .unwrap()
+            .with_extra(Some(&extra));
+        let host = config.resolve("locked", &Args::default()).expect("resolve");
+        assert_eq!(host.passphrase.as_deref(), Some("open sesame"));
+        assert!(host.password.is_none());
+    }
+
+    #[test]
+    fn a_passphrase_command_runs_last() {
+        let main = temp_file("config2", "Host locked2\n    HostName 192.0.2.21\n");
+        let extra = temp_file(
+            "password2",
+            "Host locked2\n    PassphraseCommand echo from-command\n",
+        );
+        let config = SshConfigFile::load(Some(main.to_str().unwrap()))
+            .unwrap()
+            .with_extra(Some(&extra));
+        let host = config
+            .resolve("locked2", &Args::default())
+            .expect("resolve");
+        assert_eq!(host.passphrase.as_deref(), Some("from-command"));
     }
 }

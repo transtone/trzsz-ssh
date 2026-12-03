@@ -252,9 +252,10 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
                 forward_agent: (args.forward_agent || options.forward_agent)
                     && !args.no_forward_agent,
                 subsystem: args.subsystem,
-                expect: tssh::expect::ExpectConfig::from_lookup(|key| {
-                    config.ex_option(&destination, &args, key)
-                }),
+                expect: tssh::expect::ExpectConfig::from_lookup(
+                    |key| config.ex_option(&destination, &args, key),
+                    |key| config.ex_options(&destination, &args, key),
+                ),
                 // `-X` and `ForwardX11 yes` both turn forwarding on; `-Y` is
                 // trusted forwarding, and `ForwardX11Trusted` decides otherwise.
                 x11_forward: (args.x11_forward

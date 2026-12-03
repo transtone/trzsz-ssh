@@ -11,16 +11,21 @@
 //! # or
 //! ExpectRegex1  = Password:\s*$      # regex, matched against the raw bytes
 //! ExpectSendText1 = yes\r            # escapes \r \n \t \\ , `\|` sends in parts
+//! ExpectSendTotp1 = <base32 secret>  # RFC 6238 code, sent like a password
+//! ExpectSendOtp1 = <command>         # its stdout, sent like a password
+//! ExpectCaseSendPass1 = *assword:* ****  # per-output case sends (repeatable)
 //! ExpectSleepMS = 100                # pause between parts
 //! ExpectPassSleep = each|enter       # pause per character / before the return
 //! ```
 //!
-//! Not ported yet: TOTP/OTP senders, `ExpectCaseSend*`, capture groups.
+//! Not ported yet: capture groups (`%{name}` tokens).
 
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+use hmac::{Hmac, Mac};
 use russh::ChannelMsg;
+use sha1::Sha1;
 
 const DEFAULT_TIMEOUT_SECONDS: u64 = 30;
 const DEFAULT_SLEEP_MS: u64 = 100;
@@ -33,6 +38,16 @@ pub struct Step {
     /// Regex, matched against the raw output.
     pub regex: Option<String>,
     pub send: Option<Send>,
+    /// `ExpectCaseSend*`: send as soon as one of these matches the output.
+    pub case_sends: Vec<CaseSend>,
+}
+
+/// One `ExpectCaseSendPass{idx}` / `ExpectCaseSendText{idx}` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseSend {
+    /// Glob pattern, matched (unanchored) against the escaped output so far.
+    pub pattern: String,
+    pub send: Send,
 }
 
 /// What to type once the step matched.
@@ -42,6 +57,11 @@ pub enum Send {
     Pass(String),
     /// Literal text with escapes; `\|` splits it into timed parts.
     Text(String),
+    /// A base32 TOTP secret: the code generated now is typed like a password.
+    Totp(String),
+    /// A command whose stdout is typed like a password; `%q` becomes the
+    /// question (the output that matched).
+    Otp(String),
 }
 
 /// The whole interaction.
@@ -63,9 +83,13 @@ pub enum PassSleep {
 }
 
 impl ExpectConfig {
-    /// Reads `Expect*` values through `lookup` (`-o` first, then the config).
+    /// Reads `Expect*` values through `lookup` (`-o` first, then the config) and
+    /// the repeatable ones (`ExpectCaseSend*`) through `lookup_all`.
     /// `None` when `ExpectCount` is unset or invalid.
-    pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Option<Self> {
+    pub fn from_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+        mut lookup_all: impl FnMut(&str) -> Vec<String>,
+    ) -> Option<Self> {
         let count: usize = lookup("ExpectCount")?.trim().parse().ok()?;
         if count == 0 {
             return None;
@@ -104,17 +128,13 @@ impl ExpectConfig {
             let regex = lookup(&format!("ExpectRegex{index}"))
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
-            let send =
-                match lookup(&format!("ExpectSendPass{index}")).filter(|value| !value.is_empty()) {
-                    Some(secret) => Some(Send::Pass(secret)),
-                    None => lookup(&format!("ExpectSendText{index}"))
-                        .filter(|value| !value.is_empty())
-                        .map(Send::Text),
-                };
+            let send = expected_sender(&mut lookup, index);
+            let case_sends = case_sends(&mut lookup_all, index);
             steps.push(Step {
                 pattern,
                 regex,
                 send,
+                case_sends,
             });
         }
         Some(Self {
@@ -128,6 +148,77 @@ impl ExpectConfig {
     pub fn is_empty(&self) -> bool {
         self.steps.is_empty()
     }
+}
+
+/// Go `getExpectSender`: the first configured sender wins, in Go's order.
+fn expected_sender(lookup: &mut impl FnMut(&str) -> Option<String>, index: usize) -> Option<Send> {
+    let value = |lookup: &mut dyn FnMut(&str) -> Option<String>, key: &str| {
+        lookup(&format!("{key}{index}"))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    if let Some(secret) = value(lookup, "ExpectSendPass") {
+        return Some(Send::Pass(decode_or_raw(&secret, "ExpectSendPass")));
+    }
+    if let Some(text) = value(lookup, "ExpectSendText") {
+        return Some(Send::Text(text));
+    }
+    let encoded = |lookup: &mut dyn FnMut(&str) -> Option<String>, key: &str| {
+        lookup(&format!("{key}{index}"))
+            .filter(|value| !value.is_empty())
+            .map(|value| decode_or_raw(&value, key))
+    };
+    if let Some(secret) = encoded(lookup, "ExpectSendEncTotp") {
+        return Some(Send::Totp(secret));
+    }
+    if let Some(command) = encoded(lookup, "ExpectSendEncOtp") {
+        return Some(Send::Otp(command));
+    }
+    if let Some(secret) = value(lookup, "ExpectSendTotp") {
+        return Some(Send::Totp(secret));
+    }
+    value(lookup, "ExpectSendOtp").map(Send::Otp)
+}
+
+/// Go `decodeSecret` for `enc*` values, falling back to the literal value so a
+/// plain password typed in the config still works.
+fn decode_or_raw(value: &str, key: &str) -> String {
+    match crate::secret::decode(value) {
+        Ok(secret) if !secret.is_empty() => secret,
+        _ => {
+            if std::env::var("TRZSZ_DEBUG").is_ok() {
+                eprintln!("tssh: {key} is not an encoded secret, using it literally");
+            }
+            value.to_string()
+        }
+    }
+}
+
+/// `ExpectCaseSendPass{idx}` / `ExpectCaseSendText{idx}`, each `pattern send`.
+fn case_sends(lookup_all: &mut impl FnMut(&str) -> Vec<String>, index: usize) -> Vec<CaseSend> {
+    let mut sends = Vec::new();
+    for (key, is_pass) in [("ExpectCaseSendPass", true), ("ExpectCaseSendText", false)] {
+        for entry in lookup_all(&format!("{key}{index}")) {
+            let Some((pattern, payload)) = entry.trim().split_once(char::is_whitespace) else {
+                eprintln!("tssh: invalid {key}{index}: {entry}");
+                continue;
+            };
+            let (pattern, payload) = (pattern.trim(), payload.trim());
+            if pattern.is_empty() || payload.is_empty() {
+                eprintln!("tssh: invalid {key}{index}: {entry}");
+                continue;
+            }
+            sends.push(CaseSend {
+                pattern: pattern.to_string(),
+                send: if is_pass {
+                    Send::Pass(decode_or_raw(payload, key))
+                } else {
+                    Send::Text(payload.to_string())
+                },
+            });
+        }
+    }
+    sends
 }
 
 /// Runs the interaction against an already started shell/subsystem.
@@ -148,6 +239,18 @@ pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &Expe
         };
         let mut raw = Vec::new();
         let mut escaped = String::new();
+        // Go builds one `caseSendList` per step: every entry keeps its own copy
+        // of the escaped output and fires as soon as its pattern matches.
+        let mut cases: Vec<(Option<regex_lite::Regex>, String)> = step
+            .case_sends
+            .iter()
+            .map(|case| {
+                (
+                    regex_lite::Regex::new(&wildcard_to_regexp(&case.pattern)).ok(),
+                    String::new(),
+                )
+            })
+            .collect();
         let matched = loop {
             let message = match deadline {
                 Some(deadline) => {
@@ -172,7 +275,23 @@ pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &Expe
                 _ => continue,
             };
             raw.extend_from_slice(&data);
-            escaped.push_str(&escape_ascii(&data));
+            let chunk = escape_ascii(&data);
+            escaped.push_str(&chunk);
+            for (index, (regex, buffer)) in cases.iter_mut().enumerate() {
+                let Some(regex) = regex.as_ref() else {
+                    continue;
+                };
+                buffer.push_str(&chunk);
+                if !regex.is_match(buffer) {
+                    continue;
+                }
+                let case = &step.case_sends[index];
+                if std::env::var("TRZSZ_DEBUG").is_ok() {
+                    eprintln!("tssh: expect case match: {}", case.pattern);
+                }
+                send_input(channel, &case.send, config, buffer).await;
+                buffer.clear();
+            }
             if compiled.matches(&raw, &escaped) {
                 break true;
             }
@@ -181,7 +300,8 @@ pub async fn run(channel: &mut russh::Channel<russh::client::Msg>, config: &Expe
             return;
         }
         match &step.send {
-            Some(send) => send_input(channel, send, config).await,
+            // Go passes the escaped output so far as the OTP command's `%q`.
+            Some(send) => send_input(channel, send, config, &escaped).await,
             None => eprintln!("tssh: expect {number} matched but sends nothing"),
         }
     }
@@ -258,25 +378,26 @@ fn escape_ascii(data: &[u8]) -> String {
 }
 
 /// Types the step's payload through the channel, with the configured pauses.
+/// `question` is the escaped output that matched, handed to `%q`.
 async fn send_input(
     channel: &mut russh::Channel<russh::client::Msg>,
     send: &Send,
     config: &ExpectConfig,
+    question: &str,
 ) {
     match send {
-        Send::Pass(secret) => {
-            for byte in secret.bytes() {
-                if channel.data(&[byte][..]).await.is_err() {
-                    return;
-                }
-                if config.pass_sleep == PassSleep::Each {
-                    tokio::time::sleep(config.sleep).await;
-                }
+        Send::Pass(secret) => send_pass(channel, secret, config).await,
+        Send::Totp(secret) => match totp_code(secret, unix_seconds()) {
+            Ok(code) => send_pass(channel, &code, config).await,
+            Err(err) => eprintln!("tssh: generate totp code failed: {err}"),
+        },
+        Send::Otp(command) => {
+            let code = otp_command_output(command, question);
+            if code.is_empty() {
+                eprintln!("tssh: otp command [{command}] produced nothing");
+                return;
             }
-            if config.pass_sleep == PassSleep::Enter {
-                tokio::time::sleep(config.sleep).await;
-            }
-            let _ = channel.data(&b"\r"[..]).await;
+            send_pass(channel, &code, config).await;
         }
         Send::Text(text) => {
             for (index, part) in decode_text(text).into_iter().enumerate() {
@@ -287,6 +408,122 @@ async fn send_input(
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Types a secret byte by byte, then a carriage return (Go's pass sender).
+async fn send_pass(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    secret: &str,
+    config: &ExpectConfig,
+) {
+    for byte in secret.bytes() {
+        if channel.data(&[byte][..]).await.is_err() {
+            return;
+        }
+        if config.pass_sleep == PassSleep::Each {
+            tokio::time::sleep(config.sleep).await;
+        }
+    }
+    if config.pass_sleep == PassSleep::Enter {
+        tokio::time::sleep(config.sleep).await;
+    }
+    let _ = channel.data(&b"\r"[..]).await;
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Go `getTotpCode` (pquerna/otp): RFC 6238, SHA1, 6 digits, 30 second step.
+fn totp_code(secret: &str, unix_seconds: u64) -> Result<String> {
+    let key = base32_decode(secret)?;
+    let counter = unix_seconds / 30;
+    let mut mac = Hmac::<Sha1>::new_from_slice(&key).map_err(|_| anyhow!("invalid totp secret"))?;
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
+    if offset + 4 > digest.len() {
+        return Err(anyhow!("totp digest too short"));
+    }
+    let binary = u32::from_be_bytes([
+        digest[offset],
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]) & 0x7fff_ffff;
+    Ok(format!("{:06}", binary % 1_000_000))
+}
+
+/// RFC 4648 base32, tolerant of padding, spaces and lower case like Go's
+/// `base32.StdEncoding.WithPadding(NoPadding)` in pquerna/otp.
+fn base32_decode(secret: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(secret.len() * 5 / 8 + 1);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for ch in secret.chars() {
+        let value = match ch.to_ascii_uppercase() {
+            'A'..='Z' => ch.to_ascii_uppercase() as u32 - 'A' as u32,
+            '2'..='7' => ch as u32 - '2' as u32 + 26,
+            '=' | ' ' | '\t' => continue,
+            other => return Err(anyhow!("invalid base32 character [{other}]")),
+        };
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("empty totp secret"));
+    }
+    Ok(out)
+}
+
+/// Go `getOtpCommandOutput`: run the command, `%q` becomes the question, and
+/// the trimmed stdout is the code.
+fn otp_command_output(command: &str, question: &str) -> String {
+    let argv = match crate::winargs::split_command_line(command) {
+        Ok(argv) => argv,
+        Err(err) => {
+            eprintln!("tssh: split otp command failed: {err}");
+            return String::new();
+        }
+    };
+    let Some((program, args)) = argv.split_first() else {
+        return String::new();
+    };
+    let args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg == "%q" {
+                question.to_string()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    match std::process::Command::new(program).args(&args).output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "tssh: exec otp command failed: {} {}",
+                output.status,
+                stderr.trim()
+            );
+            String::new()
+        }
+        Err(err) => {
+            eprintln!("tssh: exec otp command failed: {err}");
+            String::new()
         }
     }
 }
@@ -333,12 +570,15 @@ mod tests {
             ("ExpectRegex1", "^Password:$"),
             ("ExpectSendText2", "yes\\r"),
         ];
-        let config = ExpectConfig::from_lookup(|key| {
-            values
-                .iter()
-                .find(|(name, _)| *name == key)
-                .map(|(_, value)| value.to_string())
-        })
+        let config = ExpectConfig::from_lookup(
+            |key| {
+                values
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.to_string())
+            },
+            |_| Vec::new(),
+        )
         .expect("config");
         assert_eq!(config.timeout, Duration::from_secs(10));
         assert_eq!(config.steps.len(), 2);
@@ -351,9 +591,13 @@ mod tests {
 
     #[test]
     fn an_absent_count_disables_it() {
-        assert!(ExpectConfig::from_lookup(|_| None).is_none());
+        assert!(ExpectConfig::from_lookup(|_| None, |_| Vec::new()).is_none());
         assert!(
-            ExpectConfig::from_lookup(|key| (key == "ExpectCount").then(|| "0".into())).is_none()
+            ExpectConfig::from_lookup(
+                |key| (key == "ExpectCount").then(|| "0".into()),
+                |_| Vec::new()
+            )
+            .is_none()
         );
     }
 
@@ -384,15 +628,131 @@ mod tests {
 
     #[test]
     fn a_pattern_matches_escaped_output() {
-        let config = ExpectConfig::from_lookup(|key| match key {
-            "ExpectCount" => Some("1".into()),
-            "ExpectPattern1" => Some("*assword:*".into()),
-            "ExpectSendText1" => Some("x".into()),
-            _ => None,
-        })
+        let config = ExpectConfig::from_lookup(
+            |key| match key {
+                "ExpectCount" => Some("1".into()),
+                "ExpectPattern1" => Some("*assword:*".into()),
+                "ExpectSendText1" => Some("x".into()),
+                _ => None,
+            },
+            |_| Vec::new(),
+        )
         .expect("config");
         let compiled = compile(&config.steps[0]).expect("compile");
         assert!(compiled.matches(b"Password:", "Password:"));
         assert!(!compiled.matches(b"nope", "nope"));
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    /// RFC 6238 vectors, six digits (SHA1, 30 second step).
+    #[test]
+    fn totp_matches_the_rfc_vectors() {
+        let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"; // "12345678901234567890"
+        assert_eq!(totp_code(secret, 59).unwrap(), "287082");
+        assert_eq!(totp_code(secret, 1_111_111_109).unwrap(), "081804");
+        // Lower case, spaces and padding are tolerated.
+        assert_eq!(
+            totp_code("gezd gnbv gy3t qojq gezd gnbv gy3t qojq====", 59).unwrap(),
+            "287082"
+        );
+        assert!(totp_code("not base32!", 59).is_err());
+    }
+
+    #[test]
+    fn the_sender_order_follows_go() {
+        let values = [
+            ("ExpectCount", "1"),
+            ("ExpectPattern1", "*"),
+            ("ExpectSendPass1", "plain"),
+            ("ExpectSendText1", "text"),
+            ("ExpectSendTotp1", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+        ];
+        let step = |values: &[(&str, &str)]| {
+            ExpectConfig::from_lookup(
+                |key| {
+                    values
+                        .iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, value)| value.to_string())
+                },
+                |_| Vec::new(),
+            )
+            .expect("config")
+            .steps
+        };
+        // Pass wins over the rest, then Text, then TOTP.
+        assert_eq!(step(&values)[0].send, Some(Send::Pass("plain".into())));
+        let without_pass: Vec<_> = values
+            .iter()
+            .filter(|(name, _)| *name != "ExpectSendPass1")
+            .copied()
+            .collect();
+        assert_eq!(step(&without_pass)[0].send, Some(Send::Text("text".into())));
+        let totp_only: Vec<_> = values
+            .iter()
+            .filter(|(name, _)| *name != "ExpectSendPass1" && *name != "ExpectSendText1")
+            .copied()
+            .collect();
+        assert_eq!(
+            step(&totp_only)[0].send,
+            Some(Send::Totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into()))
+        );
+    }
+
+    #[test]
+    fn case_sends_are_parsed_per_step() {
+        let config = ExpectConfig::from_lookup(
+            |key| match key {
+                "ExpectCount" => Some("2".into()),
+                "ExpectPattern1" => Some("*".into()),
+                "ExpectPattern2" => Some("*".into()),
+                _ => None,
+            },
+            |key| match key {
+                "ExpectCaseSendText1" => {
+                    vec!["*yes* yes-text".to_string(), "*no* no-text".to_string()]
+                }
+                "ExpectCaseSendPass2" => vec!["*assword:*  s3cret".to_string()],
+                _ => Vec::new(),
+            },
+        )
+        .expect("config");
+        assert_eq!(config.steps[0].case_sends.len(), 2);
+        assert_eq!(
+            config.steps[0].case_sends[0],
+            CaseSend {
+                pattern: "*yes*".into(),
+                send: Send::Text("yes-text".into())
+            }
+        );
+        assert_eq!(
+            config.steps[1].case_sends[0].send,
+            Send::Pass("s3cret".into())
+        );
+        // An entry without a payload is dropped, not fatal.
+        let config = ExpectConfig::from_lookup(
+            |key| match key {
+                "ExpectCount" => Some("1".into()),
+                "ExpectPattern1" => Some("*".into()),
+                _ => None,
+            },
+            |_| vec!["onlypattern".to_string()],
+        )
+        .expect("config");
+        assert!(config.steps[0].case_sends.is_empty());
+    }
+
+    #[test]
+    fn an_otp_command_gets_the_question_as_percent_q() {
+        let output = if cfg!(windows) {
+            otp_command_output("cmd /c echo %q", "Password:")
+        } else {
+            otp_command_output("echo %q", "Password:")
+        };
+        assert_eq!(output, "Password:");
     }
 }
