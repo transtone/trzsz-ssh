@@ -76,7 +76,11 @@ fn run_new_host(args: &Args) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn run(args: Args) -> anyhow::Result<i32> {
+fn run(mut args: Args) -> anyhow::Result<i32> {
+    // `-f` implies `-n`: a background session has nobody to type into it.
+    if args.background {
+        args.no_command = true;
+    }
     // `--new-host` is a standalone tool: prompt, write the config, maybe log in.
     if args.new_host {
         return run_new_host(&args);
@@ -143,6 +147,11 @@ fn run(args: Args) -> anyhow::Result<i32> {
     }
 
     let host = config.resolve(&destination, &args)?;
+
+    // Go `-f`: hand the job to a detached copy of ourselves, then return.
+    if let Some(code) = spawn_background(&args)? {
+        return Ok(code);
+    }
     if args.debug {
         eprintln!("tssh: resolved {}", host.target());
         eprintln!("tssh: identity files {:?}", host.identity_files);
@@ -289,6 +298,33 @@ async fn wait_for_ctrl_c() {
         }
     });
     let _ = rx.await;
+}
+
+/// Go `background`: re-run ourselves with `TRZSZ-SSH-BACKGROUND=TRUE` and exit,
+/// so the session outlives the terminal that started it. `Some(0)` means this
+/// process was the parent and is done.
+fn spawn_background(args: &Args) -> anyhow::Result<Option<i32>> {
+    const MARKER: &str = "TRZSZ-SSH-BACKGROUND";
+    if !args.background {
+        return Ok(None);
+    }
+    if std::env::var(MARKER).is_ok_and(|value| value == "TRUE") {
+        return Ok(None); // this is the child the parent spawned
+    }
+    let exe = std::env::current_exe().context("locate the tssh executable")?;
+    std::process::Command::new(exe)
+        // The destination was already resolved (picker included), so the copy
+        // inherits the original words unchanged.
+        .args(std::env::args_os().skip(1))
+        .env(MARKER, "TRUE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        // Errors still reach the terminal that started us, like Go's
+        // `cmd.Stderr = os.Stderr`.
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .context("run in background")?;
+    Ok(Some(0))
 }
 
 /// `[command [arguments...]]` joined the way `ssh` passes it to the remote shell.

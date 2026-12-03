@@ -81,5 +81,5 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 
 ## 仍未实现的参数（`src/args.rs` 的 `unimplemented_flags`，带了就报错退出）
 
-`-f`、`-c <cipher>`、`-M/-S/-O`、`--reconnect`、`--relay`、`--client`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
-其余参数都已接线：`-g`、`-J`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。
+`-c <cipher>`、`-M/-S/-O`、`--reconnect`、`--relay`、`--client`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
+其余参数都已接线：`-f`（重新执行自身并带 `TRZSZ-SSH-BACKGROUND=TRUE`，等于 `-n`）、`-g`、`-J`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。

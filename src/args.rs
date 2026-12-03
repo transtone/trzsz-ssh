@@ -270,7 +270,6 @@ impl Args {
                 flags.push(name);
             }
         };
-        check(self.background, "-f");
         check(self.cipher_spec.is_some(), "-c");
         check(self.control_master, "-M");
         check(self.control_path.is_some(), "-S");
@@ -353,6 +352,8 @@ mod tests {
         let args = Args::parse_from(["tssh", "--tracelog", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "--remove-host-key", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "-f", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-M", "web01"]);
         assert_eq!(args.unimplemented_flags(), vec!["-M"]);
