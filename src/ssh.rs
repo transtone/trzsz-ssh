@@ -53,6 +53,9 @@ pub struct ConnectOptions {
     pub server_alive_interval: u64,
     /// `ServerAliveCountMax`: unanswered keepalives before giving up.
     pub server_alive_count_max: usize,
+    /// The session owns the keep-alive task (Go semantics), so russh must not
+    /// send its own; the `-N` path has no session and keeps russh's.
+    pub keepalive_by_session: bool,
 }
 
 impl ConnectOptions {
@@ -73,6 +76,7 @@ impl ConnectOptions {
             forward_agent: host.forward_agent.unwrap_or(false),
             server_alive_interval: host.server_alive_interval,
             server_alive_count_max: host.server_alive_count_max,
+            keepalive_by_session: true,
         }
     }
 }
@@ -218,7 +222,8 @@ impl SshConnection {
         let client_config = Arc::new(client::Config {
             // `ServerAliveInterval` keepalives, like Go's keep-alive goroutine
             // (minus the RTT title, which needs a timed request of our own).
-            keepalive_interval: (options.server_alive_interval > 0)
+            keepalive_interval: (options.server_alive_interval > 0
+                && !options.keepalive_by_session)
                 .then(|| std::time::Duration::from_secs(options.server_alive_interval)),
             keepalive_max: options.server_alive_count_max.max(1),
             inactivity_timeout: None,

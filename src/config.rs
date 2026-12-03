@@ -28,6 +28,8 @@ pub struct ResolvedHost {
     pub server_alive_interval: u64,
     /// `ServerAliveCountMax`, russh's default of 3 otherwise.
     pub server_alive_count_max: usize,
+    /// `ServerAliveAlways yes`: keep sending even while data arrives.
+    pub server_alive_always: bool,
     /// X11 forwarding knobs, straight from the config (`-o` applied later).
     pub x11_forward: Option<String>,
     pub x11_trusted: Option<String>,
@@ -53,6 +55,8 @@ pub struct SshConfigFile {
     /// tssh's own keys inside an ssh_config, written as `#!! key value` so
     /// OpenSSH ignores them (Go parses these with its own config fork).
     ext: Vec<ExtValue>,
+    /// The file that was read, for `ssh -G -F` when `UseOpenSSHConfig` is on.
+    path: Option<PathBuf>,
 }
 
 /// One `#!! key value` line and the `Host` pattern it belongs to.
@@ -84,6 +88,7 @@ impl SshConfigFile {
             config: parse_config_file(&file)?,
             extra: None,
             ext: parse_ext_values(&file),
+            path: Some(file),
         })
     }
 
@@ -92,6 +97,7 @@ impl SshConfigFile {
             config: ssh2_config::SshConfig::default(),
             extra: None,
             ext: Vec::new(),
+            path: None,
         }
     }
 
@@ -344,7 +350,7 @@ impl SshConfigFile {
             overrides.identity_files.clone()
         };
 
-        Ok(ResolvedHost {
+        let mut host = ResolvedHost {
             alias,
             host_name,
             user,
@@ -367,6 +373,20 @@ impl SshConfigFile {
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|count| *count > 0)
                 .unwrap_or_else(|| server_alive_count(&extra, &params)),
+            server_alive_always: from_option("ServerAliveAlways")
+                .or_else(|| {
+                    extra
+                        .as_ref()
+                        .and_then(|e| unsupported(e, "ServerAliveAlways"))
+                })
+                .or_else(|| unsupported(&params, "ServerAliveAlways"))
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "yes" | "true" | "on" | "1"
+                    )
+                })
+                .unwrap_or(false),
             password: extra
                 .as_ref()
                 .and_then(|e| secret_option(e, "Password"))
@@ -401,7 +421,101 @@ impl SshConfigFile {
             xauth_location: from_option("XAuthLocation")
                 .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "XAuthLocation")))
                 .or_else(|| unsupported(&params, "XAuthLocation")),
-        })
+        };
+
+        // `UseOpenSSHConfig = yes`: OpenSSH's own reading of the config wins
+        // over our parse, so `Match`, `Include` and `CanonicalizeHostname` work
+        // without being re-implemented here. `-o` and the dedicated flags still
+        // come first, exactly like Go's `getConfig`.
+        if let Some(effective) = self.effective_config(destination, args) {
+            if overrides.host_name.is_none()
+                && let Some(name) = effective.get("hostname")
+            {
+                host.host_name = name.to_string();
+            }
+            if overrides.user.is_none()
+                && parsed.user.is_none()
+                && let Some(name) = effective.get("user")
+            {
+                host.user = name.to_string();
+            }
+            if overrides.port.is_none()
+                && parsed.port.is_none()
+                && let Some(port) = effective.get("port").and_then(|p| p.parse::<u16>().ok())
+            {
+                host.port = port;
+            }
+            if overrides.identity_files.is_empty() {
+                let files = effective.get_all("identityfile");
+                if !files.is_empty() {
+                    host.identity_files = files
+                        .iter()
+                        .map(|path| expand_home(Path::new(path)))
+                        .collect();
+                }
+            }
+            if overrides.proxy_jump.is_none() {
+                host.proxy_jump = effective.get("proxyjump").map(str::to_string);
+            }
+            if let Some(command) = effective.get("proxycommand") {
+                host.proxy_command = Some(command.to_string());
+            }
+            if let Some(agent) = effective.get("forwardagent") {
+                host.forward_agent = Some(agent.eq_ignore_ascii_case("yes"));
+            }
+            if let Some(interval) = effective
+                .get("serveraliveinterval")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                host.server_alive_interval = interval;
+            }
+            if let Some(count) = effective
+                .get("serveralivecountmax")
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                host.server_alive_count_max = count.max(1);
+            }
+            if let Some(value) = effective.get("forwardx11") {
+                host.x11_forward = Some(value.to_string());
+            }
+            if let Some(value) = effective.get("forwardx11trusted") {
+                host.x11_trusted = Some(value.to_string());
+            }
+            if let Some(value) = effective.get("forwardx11timeout") {
+                host.x11_timeout = Some(value.to_string());
+            }
+            if let Some(value) = effective.get("xauthlocation") {
+                host.xauth_location = Some(value.to_string());
+            }
+        }
+        Ok(host)
+    }
+
+    /// `ssh -G` for this destination, only when `UseOpenSSHConfig = yes`.
+    fn effective_config(
+        &self,
+        destination: &str,
+        args: &Args,
+    ) -> Option<crate::effective::EffectiveConfig> {
+        if !crate::userconf::global()
+            .use_openssh_config
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        let login = args.login_name.clone();
+        match crate::effective::load(
+            destination,
+            self.path.as_deref(),
+            login.as_deref(),
+            args.port,
+        ) {
+            Ok(config) => Some(config),
+            Err(err) => {
+                eprintln!("tssh: ssh -G did not answer, using the parsed config: {err}");
+                None
+            }
+        }
     }
 }
 

@@ -109,7 +109,7 @@ fn run(args: Args) -> anyhow::Result<i32> {
         return Ok(0);
     }
 
-    let destination = match args.destination.clone() {
+    let mut destination = match args.destination.clone() {
         Some(destination) => destination,
         None => {
             // No destination: show the picker, like tssh does. It needs a real
@@ -127,6 +127,12 @@ fn run(args: Args) -> anyhow::Result<i32> {
             }
         }
     };
+
+    // Go `predictDestination`: a destination that is not a host but matches
+    // some hosts by keyword opens the picker with that keyword typed in.
+    if let Some(alias) = predict_destination(&config, &args, user_config, &destination) {
+        destination = alias;
+    }
 
     let unimplemented = args.unimplemented_flags();
     if !unimplemented.is_empty() {
@@ -153,7 +159,9 @@ fn run(args: Args) -> anyhow::Result<i32> {
     }
 
     let policy = host_key_policy(&args);
-    let options = ConnectOptions::from_resolved(&host, policy);
+    let mut options = ConnectOptions::from_resolved(&host, policy);
+    // `-N` never starts a session, so russh keeps the keep-alive there.
+    options.keepalive_by_session = !args.no_command;
     let command = command_line(&args);
     // Parsed before connecting, so a typo fails fast.
     let remote_binds = remote_bind_list(&args)?;
@@ -203,6 +211,11 @@ fn run(args: Args) -> anyhow::Result<i32> {
             return Ok(0);
         }
 
+        // `SetTerminalTitle = yes`: the destination becomes the title.
+        if title_shows_destination(user_config) {
+            tssh::keepalive::set_terminal_title(&destination);
+        }
+
         session::run(
             connection,
             command,
@@ -233,6 +246,15 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 x11_trusted_config: host.x11_trusted.clone(),
                 x11_timeout: host.x11_timeout.clone(),
                 xauth_location: host.xauth_location.clone(),
+                // Go's keep-alive goroutine, with `ServerAliveAlways` and the
+                // optional round trip in the terminal title.
+                keepalive: (host.server_alive_interval > 0).then(|| tssh::keepalive::Config {
+                    interval: host.server_alive_interval,
+                    count_max: host.server_alive_count_max,
+                    always: host.server_alive_always,
+                    show_rtt: title_shows_rtt(user_config),
+                    title: destination.clone(),
+                }),
                 ..SessionOptions::new()
             },
         )
@@ -277,6 +299,101 @@ fn command_line(args: &Args) -> Option<String> {
     } else {
         Some(parts.join(" "))
     }
+}
+
+/// Go `predictDestination`: a destination that is neither a configured alias
+/// nor a resolvable host, but does match some hosts by keyword, opens the
+/// picker with that keyword typed in. Returns the chosen alias, if any.
+fn predict_destination(
+    config: &SshConfigFile,
+    args: &Args,
+    user: &tssh::userconf::UserConfig,
+    destination: &str,
+) -> Option<String> {
+    use std::io::IsTerminal;
+    // The picker needs a terminal, and `UseOpenSSHConfig` hands the decision to
+    // `ssh -G`, which knows nothing about our alias list.
+    if !std::io::stdin().is_terminal() || user.use_openssh_config.unwrap_or(false) {
+        return None;
+    }
+    if !user.fuzzy_host_selection.unwrap_or(true) {
+        return None;
+    }
+    // `user@host`, `host:port`, `[v6]`, an address or a pattern: real
+    // destinations, not keywords.
+    if destination
+        .chars()
+        .any(|ch| ".:[]@*?".contains(ch) || ch.is_ascii_digit())
+    {
+        return None;
+    }
+    if config.host_names().iter().any(|name| name == destination) {
+        return None;
+    }
+
+    let items = host_items(config, args);
+    let keywords: Vec<String> = destination
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let matches = |item: &tssh::picker::Item| {
+        let haystack = format!(
+            "{}\n{}\n{}",
+            item.alias.to_lowercase(),
+            item.host.to_lowercase(),
+            item.group_labels.to_lowercase()
+        );
+        keywords.iter().all(|keyword| haystack.contains(keyword))
+    };
+    if !items.iter().any(matches) {
+        return None;
+    }
+    // Go gives DNS 200 ms; a name that resolves is a real host after all.
+    if resolves_quickly(destination) {
+        return None;
+    }
+
+    let mut style = tssh::picker::PickerStyle::from_user_config(user);
+    style.initial_query = Some(destination.to_string());
+    match tssh::picker::pick(items, style) {
+        Ok(tssh::picker::Choice::Host(host)) => Some(host),
+        _ => None,
+    }
+}
+
+/// Go `lookupHostWithTimeout(dest, 200ms)`.
+fn resolves_quickly(host: &str) -> bool {
+    use std::net::ToSocketAddrs;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let name = host.to_string();
+    std::thread::spawn(move || {
+        let found = (name.as_str(), 22)
+            .to_socket_addrs()
+            .map(|mut addrs| addrs.next().is_some())
+            .unwrap_or(false);
+        let _ = tx.send(found);
+    });
+    // A lookup that is still running counts as resolving: never hijack a name
+    // the resolver may know.
+    rx.recv_timeout(std::time::Duration::from_millis(200))
+        .unwrap_or(true)
+}
+
+/// `SetTerminalTitle = rtt`: put the keep-alive round trip in the title.
+fn title_shows_rtt(config: &tssh::userconf::UserConfig) -> bool {
+    config
+        .set_terminal_title
+        .as_deref()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("rtt"))
+}
+
+/// `SetTerminalTitle = yes`: put the destination in the title once.
+fn title_shows_destination(config: &tssh::userconf::UserConfig) -> bool {
+    config
+        .set_terminal_title
+        .as_deref()
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "yes" | "true"))
 }
 
 /// `-o StrictHostKeyChecking=...`, defaulting to accept-new like OpenSSH 8+.

@@ -359,6 +359,12 @@ pub struct PickerStyle {
     pub selected_icon: String,
     /// Which fields the details panel shows, in this order.
     pub detail_items: Vec<Field>,
+    /// `PromptSearchPointer = pipe`: a blinking pipe instead of the icon.
+    pub search_pointer: Option<String>,
+    /// `PromptDefaultMode = search`: start in search mode.
+    pub default_mode_search: bool,
+    /// A keyword the picker opens with (Go `predictDestination`).
+    pub initial_query: Option<String>,
     /// Go colour keys mapped to what was configured, e.g.
     /// `active_alias -> "cyan|bold"`.
     colors: HashMap<String, String>,
@@ -371,6 +377,9 @@ impl Default for PickerStyle {
             cursor_icon: "🧨".to_string(),
             selected_icon: "✔".to_string(),
             detail_items: Field::ALL.to_vec(),
+            search_pointer: None,
+            default_mode_search: false,
+            initial_query: None,
             colors: HashMap::new(),
         }
     }
@@ -398,6 +407,15 @@ impl PickerStyle {
                 style.detail_items = fields;
             }
         }
+        style.default_mode_search = config
+            .prompt_default_mode
+            .as_deref()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("search"));
+        style.search_pointer = config
+            .prompt_search_pointer
+            .as_deref()
+            .filter(|value| value.trim().eq_ignore_ascii_case("pipe"))
+            .map(|_| "[5m|[0m".to_string());
         style.colors = config.prompt_theme_colors.clone();
         style
     }
@@ -516,7 +534,7 @@ pub fn render(
         lines.push(format!(
             "{}{} {}▏{reset}",
             style.color("label_icon"),
-            SEARCH_ICON,
+            style.search_pointer.as_deref().unwrap_or(SEARCH_ICON),
             model.query(),
         ));
     } else {
@@ -778,6 +796,18 @@ impl Screen {
 
 /// Run the picker inline. `Cancelled` when there is nothing to show or the user
 /// gave up.
+/// `PromptDefaultMode = search`, or a keyword the picker was opened with.
+fn enter_search_mode(model: &mut PickerModel, style: &PickerStyle) {
+    if let Some(query) = style.initial_query.clone().filter(|q| !q.is_empty()) {
+        model.on_key(Key::ToggleSearch);
+        for ch in query.chars() {
+            model.on_key(Key::Char(ch));
+        }
+    } else if style.default_mode_search {
+        model.on_key(Key::ToggleSearch);
+    }
+}
+
 pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     if items.is_empty() {
         return Ok(Choice::Cancelled);
@@ -799,6 +829,8 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
             for ch in query.chars() {
                 model.on_key(Key::Char(ch));
             }
+        } else {
+            enter_search_mode(&mut model, &style);
         }
         let size = terminal::size().unwrap_or((100, 30));
         for line in render(&model, lang, size, &style) {
@@ -812,6 +844,8 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     }
 
     let mut model = PickerModel::new(items, style.page_size);
+    // `PromptDefaultMode = search` / a predicted keyword opens in search mode.
+    enter_search_mode(&mut model, &style);
     enable_raw_mode()?;
     // The picker reads console *events* (crossterm), not VT bytes, so the VT
     // input bit must be off. Setting it explicitly also undoes the bit a killed

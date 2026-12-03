@@ -3,6 +3,7 @@
 //! the bytes pass through a `TrzszFilter`, like `tssh/trzsz.go` does.
 
 use std::io::{IsTerminal, Read, Write};
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use std::time::Duration;
@@ -48,6 +49,8 @@ pub struct SessionOptions {
     pub x11_timeout: Option<String>,
     /// `XAuthLocation`.
     pub xauth_location: Option<String>,
+    /// Go's keep-alive task; russh's built-in one is only used without it.
+    pub keepalive: Option<crate::keepalive::Config>,
 }
 
 impl SessionOptions {
@@ -110,6 +113,16 @@ pub async fn run(
             .context("request pty")?;
     }
 
+    // `SetTerminalTitle = rtt` needs a round trip. Go measures it per
+    // keep-alive, but russh never surfaces the reply to a global request, so
+    // the answer to the shell/exec request is timed instead: that is a real
+    // round trip and costs the server nothing extra.
+    let show_rtt = options
+        .keepalive
+        .as_ref()
+        .is_some_and(|config| config.show_rtt);
+    let mut shell_sent: Option<std::time::Instant> = None;
+
     // `-s` names a subsystem (sftp, ...) rather than a command.
     if options.subsystem {
         let name = command
@@ -133,6 +146,9 @@ pub async fn run(
                 .await
                 .context("request shell")?,
         }
+    }
+    if show_rtt {
+        shell_sent = Some(std::time::Instant::now());
     }
 
     // Go xecExpectInteractions: answer the login prompts before the session
@@ -235,6 +251,13 @@ pub async fn run(
         spawn_stdin_pump(stdin_tx.clone());
     }
 
+    // Go's keep-alive goroutine: idle-only sending, `ServerAliveAlways`, the
+    // round trip in the title, and exit code 205 on timeout.
+    let keepalive_state = Arc::new(crate::keepalive::State::default());
+    if let Some(config) = options.keepalive.clone().filter(|c| c.is_enabled()) {
+        crate::keepalive::spawn(Arc::clone(&handle), config, Arc::clone(&keepalive_state));
+    }
+
     loop {
         tokio::select! {
             message = channel.wait() => {
@@ -245,8 +268,15 @@ pub async fn run(
                 {
                     eprintln!("tssh: channel event {message:?}");
                 }
+                // The first reply to the shell request is the round trip.
+                if let Some(sent) = shell_sent
+                    && matches!(message, Some(ChannelMsg::Success) | Some(ChannelMsg::Failure))
+                {
+                    keepalive_state.set_rtt(sent.elapsed().as_millis() as u64);
+                    shell_sent = None;
+                }
                 match message {
-                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {                        keepalive_state.touch();
                         // The filter loop can stop on its own; never let that
                         // freeze the session — fall back to pass-through.
                         if filter.as_ref().is_some_and(|pump| !pump.alive()) {
@@ -305,6 +335,15 @@ pub async fn run(
             }
             Some(size) = resize_rx.recv() => {
                 let _ = channel.window_change(size.0, size.1, 0, 0).await;
+            }
+            // The keep-alive gave up: Go exits with `kExitCodeKeepAlive`.
+            _ = tokio::time::sleep(Duration::from_millis(200)), if options.keepalive.is_some() => {
+                if let Some(reason) = keepalive_state.timed_out() {
+                    let _ = write!(stdout, "\r\ntssh: {reason}\r\n");
+                    let _ = stdout.flush();
+                    exit_status = Some(crate::keepalive::EXIT_CODE_KEEPALIVE as u32);
+                    break;
+                }
             }
             Some((port, reply)) = tunnel_rx.recv() => {
                 let bridge = open_tunnel(&handle, port).await;

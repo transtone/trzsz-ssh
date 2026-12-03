@@ -26,9 +26,9 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | CLI 参数 | `args.go` (166)、`cmd/tssh/main.go` (39) | ✅ ssh 兼容参数 + tssh 扩展都能解析；未实现的参数明确报错 | `src/args.rs`、`src/bin/tssh.rs` |
 | 版本 | `version.go` (83) | ✅ | `src/version.rs` |
 | ssh_config | `config.go` (857)、`effective_config.go` (132) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i`；详情面板展示该主机实际声明的选项。**缺 `Include`、`Match`、`CanonicalizeHostname`、证书文件** | `src/config.rs` |
-| `~/.tssh.conf` | `config.go` 的一部分、`tokens.go` (256)、`env.go` (148) | 🟡 已解析并接线：`Language`、`ConfigPath`、`PromptPageSize`、`PromptCursorIcon`、`PromptSelectedIcon`、`PromptDetailItems`、`PromptThemeColors`、`DefaultUploadPath`、`DefaultDownloadPath`、`AllowedAutoUploadDirs`、`DragFileUploadCommand`、`ProgressColorPair`、`ZmodemAutoRename`。**缺 `SetTerminalTitle`、`FuzzyHostSelection`、`UseOpenSSHConfig`、`PromptDefaultMode`、`PromptSearchPointer`、`CustomDnsServer`** | `src/userconf.rs` |
+| `~/.tssh.conf` | `config.go` 的一部分、`tokens.go` (256)、`env.go` (148) | 🟡 已解析并接线：`Language`、`ConfigPath`、`PromptPageSize`、`PromptCursorIcon`、`PromptSelectedIcon`、`PromptDetailItems`、`PromptThemeColors`、`DefaultUploadPath`、`DefaultDownloadPath`、`AllowedAutoUploadDirs`、`DragFileUploadCommand`、`ProgressColorPair`、`ZmodemAutoRename`、`SetTerminalTitle`（`yes`/`true` 设目的地、`rtt` 设往返毫秒）、`FuzzyHostSelection`（目的地不像主机但能模糊命中时带着关键词打开选择器）、`PromptDefaultMode=search`、`PromptSearchPointer=pipe`。**`UseOpenSSHConfig`**（跑 `ssh -G -F <config> [-l user] [-p port] <dest>`，用 OpenSSH 自己的解析结果覆盖我方解析：`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`/`ForwardAgent`/`ServerAlive*`/X11 项，`-o` 与专用参数仍优先）。**缺 `CustomDnsServer`（属 DNS/SSHFP 模块）** | `src/userconf.rs` |
 | `~/.ssh/password`（`ExConfigPath`） | `config.go` 的 `getExConfig` / `getSecretConfig` 部分 | 🟡 作为 ssh_config 格式的第二个文件加载，取值优先于主配置：`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`/`ForwardAgent`，以及 `Password`、`PasswordCommand`（命令输出当密码）。**缺 `enc*` 加密密文解码、`--enc-secret` 工具** | `src/config.rs` |
-| 连接 / 登录 | `ssh.go` (408)、`login.go` (853)、`comm.go` (612)、`main.go` (531) | 🟡 TCP、exec/shell/**`-s` 子系统**、pty、resize（unix SIGWINCH / win 轮询）、**`ServerAliveInterval`/`ServerAliveCountMax` 心跳**（`-o` 优先于配置）、退出码、`ProxyJump` 链、`ProxyCommand`、`~` 转义控制台、请求被拒时立即报错退出。**缺 `-f` 后台、`--reconnect`、UDP 编排** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs`、`src/escape.rs` |
+| 连接 / 登录 | `ssh.go` (408)、`login.go` (853)、`comm.go` (612)、`main.go` (531) | 🟡 TCP、exec/shell/**`-s` 子系统**、pty、resize（unix SIGWINCH / win 轮询）、**`ServerAliveInterval`/`ServerAliveCountMax` 心跳**（`-o` 优先于配置；按 Go 语义只在服务端静默时发送、`ServerAliveAlways` 强制发送、超时以退出码 205 结束）、退出码、`ProxyJump` 链、`ProxyCommand`、`~` 转义控制台、请求被拒时立即报错退出。**缺 `-f` 后台、`--reconnect`、UDP 编排** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs`、`src/escape.rs` |
 | 认证 | `auth_method.go` (470)、`keys.go` (514)、`agent*.go` (211)、`algos.go` (146)、`otp.go` (66)、`krb5.go` (115)、`internal/krb5` (224) | 🟡 `-i`/`~/.ssh/id_*`（多条目 + `%d/%h/%p/%r/%u`）、agent（Unix socket / Windows 命名管道）、**keyboard-interactive（2FA/OTP 提示）**、密码、**`-A`/`ForwardAgent` agent 转发**；只在 key 加密时才问 passphrase。**缺 证书认证、Kerberos(GSSAPI)、Pageant、passphrase 缓存** | `src/ssh.rs` |
 | 主机密钥 | `known_hosts.go` (371) | 🟡 校验 + accept-new 记录 + 变更拒绝。**缺 `--remove-host-key`、hashed 条目、`UpdateHostKeys`、`HostKeyAlias`** | `src/ssh.rs` |
 | 终端控制 | `term_unix.go` (671)、`term_windows.go` (339)、`stdio.go` (237)、`console.go` (227)、`ctrl_unix.go` (415)、`ctrl_windows.go` (56) | 🟡 见下方「终端层逐项对照」 | `src/session.rs`、`src/console.rs`、`src/escape.rs` |
@@ -71,7 +71,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 2. ✅ trzsz 集成（filter + 隧道、`--upload-file`/`--download-path`）
 3. ✅ 主机选择列表（Go `tiny` 主题、i18n、`~/.tssh.conf` 外观）
 4. ✅ 端口转发 TCP（`-L/-R/-D/-W`）
-5. 🟡 `~/.tssh.conf`（已接线常用项）→ 补 `ExConfigPath`/`SetTerminalTitle`/`FuzzyHostSelection`
+5. 🟡 `~/.tssh.conf` → 只剩 `CustomDnsServer`（依赖 DNS 模块）
 6. ⬜ `--expect`（572 行）
 7. ⬜ tools 子命令（约 1,400 行）
 8. ✅ X11（424 行）
