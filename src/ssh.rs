@@ -710,19 +710,17 @@ async fn keyboard_interactive(
 
 /// A single answer: `echo` decides whether the terminal shows what is typed.
 fn ask(text: &str, echo: bool) -> Result<String> {
-    use std::io::{BufRead, IsTerminal, Write};
-    if !std::io::stdin().is_terminal() {
-        return Err(anyhow!("cannot answer \"{text}\": stdin is not a tty"));
-    }
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{text}")?;
-    stderr.flush()?;
-    if !echo {
-        return rpassword::read_password().context("read answer");
-    }
-    let mut answer = String::new();
-    std::io::stdin().lock().read_line(&mut answer)?;
-    Ok(answer.trim_end_matches(['\r', '\n']).to_string())
+    // Go `getKeyboardInput` + `getStderrOutput`: the question goes to the real
+    // console, so a piped stdin (scp -S tssh) can still be answered.
+    let mut console = crate::prompt::Console::open()
+        .with_context(|| format!("cannot answer \"{text}\": no console available"))?;
+    console.write(text)?;
+    let answer = if echo {
+        console.read_line()
+    } else {
+        console.read_secret()
+    };
+    answer.context("read answer")
 }
 
 /// A single public-key attempt.
@@ -914,17 +912,10 @@ async fn try_agent(
 }
 
 fn prompt(text: &str) -> Result<String> {
-    use std::io::IsTerminal;
-    use std::io::Write;
-    if !std::io::stdin().is_terminal() {
-        return Err(anyhow!(
-            "cannot prompt for a passphrase or password: stdin is not a tty"
-        ));
-    }
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{text}")?;
-    stderr.flush()?;
-    rpassword::read_password().context("read password")
+    let mut console = crate::prompt::Console::open()
+        .context("cannot prompt for a passphrase or password: no console available")?;
+    console.write(text)?;
+    console.read_secret().context("read password")
 }
 
 #[cfg(test)]

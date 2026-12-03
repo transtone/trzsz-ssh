@@ -49,11 +49,10 @@ fn main() -> ExitCode {
 
 /// Go `execEncodeSecret`: ask once and print the encoded value.
 fn encode_secret() -> anyhow::Result<()> {
-    use std::io::Write;
-    let mut stderr = std::io::stderr();
-    write!(stderr, "Password or secret to be encoded: ")?;
-    stderr.flush()?;
-    let secret = rpassword::read_password().context("read the secret")?;
+    let mut console = tssh::prompt::Console::open()
+        .context("cannot prompt for a secret: no console available")?;
+    console.write("Password or secret to be encoded: ")?;
+    let secret = console.read_secret().context("read the secret")?;
     if secret.is_empty() {
         anyhow::bail!("empty password or secret");
     }

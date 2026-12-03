@@ -55,7 +55,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | `onTerminalResize` | win: `WINDOW_BUFFER_SIZE_EVENT`；unix: SIGWINCH | 🟡 unix 用 SIGWINCH；win 仍 200ms 轮询 |
 | `forwardInput` + `console.go` `runConsole` | Enter 后按转义字符开控制台：`~` 原样发送、`.` 断开、`q` 返回；`-o EscapeChar=` / `-o ConsoleEscapeTime=` | ✅ `src/escape.rs`（`Ctrl+Z` 菜单项 → `termctl::suspend`） |
 | `splitCommandLine` (win) | Windows 命令行拆分的转义规则 | ✅ `src/winargs.rs`（MSVCRT 规则；ProxyCommand 已用） |
-| `getKeyboardInput` / `getStderrOutput` | win: 重新打开 `CONIN$`/`CONOUT$`（管道场景下也要能读键） | ⬜ |
+| `getKeyboardInput` / `getStderrOutput` | 管道场景下也要能读键、把提示写到真终端：unix `/dev/tty`，win `CONIN$`/`CONOUT$` | ✅ `src/prompt.rs`（回显用 termios `ECHO*` / Win32 `ENABLE_ECHO_INPUT` 临时关掉，出错也会还原；密码、passphrase、keyboard-interactive、`--enc-secret`、`--new-host` 都走它） |
 | `sttyMakeRaw` / `sttyReset` / `sttySize` | 老 Windows 无 VT 时退回 `stty` | ⬜ |
 | `injectConsoleSpace` / `makeSpaceKeyEvent` | 唤醒卡在 `ReadConsoleInput` 的读线程 | ⬜ |
 | `sttyExecutable` + `>>`/`++` 图标降级 | 老控制台降级 | ⬜ |

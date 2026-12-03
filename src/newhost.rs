@@ -190,10 +190,10 @@ fn prompt_port(host: &str) -> Result<u16> {
 
 /// Go `promptPassword`: optional, read without echo.
 fn prompt_password() -> Result<Option<String>> {
-    let mut stderr = std::io::stderr();
-    write!(stderr, "Password (press Enter to skip): ")?;
-    stderr.flush()?;
-    let password = rpassword::read_password().context("read the password")?;
+    let mut console = crate::prompt::Console::open()
+        .context("cannot prompt for a password: no console available")?;
+    console.write("Password (press Enter to skip): ")?;
+    let password = console.read_secret().context("read the password")?;
     if password.is_empty() {
         return Ok(None);
     }

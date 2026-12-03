@@ -16,6 +16,7 @@ pub mod keepalive;
 pub mod knownhosts;
 pub mod newhost;
 pub mod picker;
+pub mod prompt;
 pub mod proxy;
 pub mod secret;
 pub mod session;
