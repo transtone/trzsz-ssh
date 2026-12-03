@@ -221,15 +221,34 @@ fn case_sends(lookup_all: &mut impl FnMut(&str) -> Vec<String>, index: usize) ->
     sends
 }
 
-/// Runs the interaction against an already started shell/subsystem.
+/// Runs the interaction, then hands the output that arrived meanwhile to the
+/// terminal — Go buffers it in a pipe and only the session shows it afterwards.
 pub async fn run(
     channel: &mut russh::Channel<russh::client::Msg>,
     config: &ExpectConfig,
     tokens: &crate::tokens::Tokens,
 ) {
+    let seen = interact(channel, config, tokens).await;
+    if !seen.is_empty() {
+        // The prompt that ended the interaction is usually in here; without it
+        // the user stares at a blank screen until the server says something.
+        use std::io::Write;
+        let mut stdout = std::io::stdout();
+        let _ = stdout.write_all(&seen);
+        let _ = stdout.flush();
+    }
+}
+
+/// The interaction itself; returns everything the server sent while it ran.
+async fn interact(
+    channel: &mut russh::Channel<russh::client::Msg>,
+    config: &ExpectConfig,
+    tokens: &crate::tokens::Tokens,
+) -> Vec<u8> {
     if std::env::var("TRZSZ_DEBUG").is_ok() {
         eprintln!("tssh: expect running {} step(s)", config.steps.len());
     }
+    let mut display: Vec<u8> = Vec::new();
     // Go `e.captures`: filled by `ExpectRegex*`, read by `%{name}` tokens.
     let mut captures: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut capture_count = 0usize;
@@ -258,7 +277,7 @@ pub async fn run(
             Ok(compiled) => compiled,
             Err(err) => {
                 eprintln!("tssh: expect {number}: {err}");
-                return;
+                return display;
             }
         };
         let mut raw = Vec::new();
@@ -286,7 +305,7 @@ pub async fn run(
                                 "tssh: expect timeout after {} seconds",
                                 config.timeout.as_secs()
                             );
-                            return;
+                            return display;
                         }
                     }
                 }
@@ -295,10 +314,11 @@ pub async fn run(
             let data = match message {
                 Some(ChannelMsg::Data { data }) => data,
                 Some(ChannelMsg::ExtendedData { data, .. }) => data,
-                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return,
+                Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return display,
                 _ => continue,
             };
             raw.extend_from_slice(&data);
+            display.extend_from_slice(&data);
             let chunk = escape_ascii(&data);
             escaped.push_str(&chunk);
             for (index, (regex, buffer)) in cases.iter_mut().enumerate() {
@@ -322,7 +342,7 @@ pub async fn run(
             }
         };
         if !matched {
-            return;
+            return display;
         }
         match &step.send {
             // Go passes the escaped output so far as the OTP command's `%q`.
@@ -330,6 +350,7 @@ pub async fn run(
             None => eprintln!("tssh: expect {number} matched but sends nothing"),
         }
     }
+    display
 }
 
 /// A step's matcher, compiled once.

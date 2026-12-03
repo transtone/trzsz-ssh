@@ -271,8 +271,6 @@ impl Args {
             }
         };
         check(self.control_master, "-M");
-        check(self.control_path.is_some(), "-S");
-        check(self.control_cmd.is_some(), "-O");
         check(self.dns.is_some(), "--dns");
         check(
             self.udp || self.kcp || self.quic || self.attach,
@@ -361,5 +359,8 @@ mod tests {
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-M", "web01"]);
         assert_eq!(args.unimplemented_flags(), vec!["-M"]);
+        // `-S` and `-O` talk to an existing master, which is implemented.
+        let args = Args::parse_from(["tssh", "-S", "/tmp/ctl", "-O", "check", "web01"]);
+        assert!(args.unimplemented_flags().is_empty());
     }
 }

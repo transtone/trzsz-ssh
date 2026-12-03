@@ -154,6 +154,11 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
 
     let host = config.resolve(&destination, &args)?;
 
+    // Go `execControlCmd`: `-O check|exit|stop` only talks to the master.
+    if let Some(command) = args.control_cmd.as_deref() {
+        return run_control_command(&args, &config, &host, &destination, command);
+    }
+
     // Go `-f`: hand the job to a detached copy of ourselves, then return.
     if let Some(code) = spawn_background(&args)? {
         return Ok(code);
@@ -606,4 +611,83 @@ fn host_items(config: &SshConfigFile, args: &Args) -> Vec<tssh::picker::Item> {
             item
         })
         .collect()
+}
+
+/// Go `kExitCodeToolsError`: a tool/control command failed.
+const EXIT_CODE_TOOLS_ERROR: i32 = 101;
+
+/// Go `execControlCmd` for `check`, `exit` and `stop`: resolve the socket from
+/// `-S` / `ControlPath`, speak the mux protocol to it, print the answer.
+fn run_control_command(
+    args: &Args,
+    config: &SshConfigFile,
+    host: &tssh::config::ResolvedHost,
+    destination: &str,
+    command: &str,
+) -> anyhow::Result<i32> {
+    let Some(command) = tssh::mux::ControlCommand::parse(command) else {
+        // Go hands anything else to OpenSSH itself; we have no such binary path.
+        anyhow::bail!(
+            "unsupported -O command [{command}]: only check, exit and stop are implemented"
+        );
+    };
+    let path = args
+        .control_path
+        .clone()
+        .or_else(|| config.ex_option(destination, args, "ControlPath"))
+        .unwrap_or_default();
+    if path.is_empty() || path.eq_ignore_ascii_case("none") {
+        eprintln!("tssh: no ControlPath specified for [{destination}]");
+        return Ok(EXIT_CODE_TOOLS_ERROR);
+    }
+    let tokens = tssh::tokens::Tokens {
+        host: host.host_name.clone(),
+        port: host.port,
+        user: host.user.clone(),
+        destination: destination.to_string(),
+        host_key_alias: config.ex_option(destination, args, "HostKeyAlias"),
+        jump_host: host
+            .proxy_jump
+            .as_deref()
+            .and_then(|jump| jump.split(',').next())
+            .map(str::trim)
+            .map(str::to_string),
+    };
+    let socket = tokens
+        .expand(&path, &Default::default())
+        .map_err(|err| anyhow::anyhow!("expand ControlPath [{path}]: {err}"))?;
+    let socket = tssh::config::expand_home(std::path::Path::new(&socket));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        let mut stream = match UnixStream::connect(&socket) {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("tssh: Control socket connect({}): {err}", socket.display());
+                return Ok(EXIT_CODE_TOOLS_ERROR);
+            }
+        };
+        // Go bounds the handshake and the command with the same deadline.
+        let timeout = Some(Duration::from_secs(10));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        match tssh::mux::control_command(&mut stream, command) {
+            Ok(message) => {
+                eprintln!("{message}");
+                Ok(0)
+            }
+            Err(err) => {
+                eprintln!("tssh: Control socket {}: {err}", socket.display());
+                Ok(EXIT_CODE_TOOLS_ERROR)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+        let _ = socket;
+        anyhow::bail!("control sockets are not supported on this platform yet")
+    }
 }

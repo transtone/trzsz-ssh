@@ -14,6 +14,7 @@ pub mod i18n;
 pub mod install;
 pub mod keepalive;
 pub mod knownhosts;
+pub mod mux;
 pub mod newhost;
 pub mod picker;
 pub mod prompt;

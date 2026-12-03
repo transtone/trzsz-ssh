@@ -59,11 +59,11 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | `sttyMakeRaw` / `sttyReset` / `sttySize` | 老 Windows 无 VT 时退回 `stty` | ⬜ |
 | `injectConsoleSpace` / `makeSpaceKeyEvent` | 唤醒卡在 `ReadConsoleInput` 的读线程 | ⬜ |
 | `sttyExecutable` + `>>`/`++` 图标降级 | 老控制台降级 | ⬜ |
-| `isSshTmuxEnv` | 判断处于 ssh/tmux 以调整行为 | ⬜ |
+| `isSshTmuxEnv` | 判断处于 ssh/tmux 以调整行为 | ✅ `src/envcheck.rs::is_ssh_tmux`（`tmux display-message -p '#{client_pid}'` 再沿着 `/proc` 找 sshd） |
 | `forwardOutput` / `wrapStdIO` | stdout/stderr 分流与转发 | 🟡 单路 stdout |
 | `terminalController` (unix 467 行) | 前后台 job control、SIGCONT、raw 恢复 | 🟡 `src/termctl.rs`：`is_foreground()`（`tcgetpgrp` vs `getpgrp`）+ 挂起前交还终端、恢复后重新 raw；**缺** Go 那个 100ms 后台监视循环与 `onForeground` 重绘回调 |
 | `suspendProcess` | Ctrl-Z 挂起 | ✅ `src/termctl.rs`（`SIGSTOP`，Windows 同 Go 一样是空实现） |
-| `ctrl_*.go` | 信号转发与中断语义 | 🟡 仅 Ctrl-C 停止传输；`SIGTERM`/`SIGHUP` 走 Go `handleExitSignals`（先还 raw 再以 206 退出）；**缺** ControlMaster 那套 |
+| `ctrl_*.go` | 信号转发与中断语义 | 🟡 仅 Ctrl-C 停止传输；`SIGTERM`/`SIGHUP` 走 Go `handleExitSignals`（先还 raw 再以 206 退出）；**缺** ControlMaster 的 `NewSession`/转发那半（`-O check/exit/stop` 已通，见下） |
 
 ## 建议顺序
 
@@ -81,5 +81,10 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 
 ## 仍未实现的参数（`src/args.rs` 的 `unimplemented_flags`，带了就报错退出）
 
-`-M/-S/-O`、`--relay`、`--client`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
-其余参数都已接线：`-f`（重新执行自身并带 `TRZSZ-SSH-BACKGROUND=TRUE`，等于 `-n`）、`--reconnect`（监督进程：去掉 `--reconnect` 重跑自己，退出后按回车重连、Ctrl+C 退出）、`-c`（cipher/kex 规格）、`-g`、`-J`、`--relay`/`--client`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。
+`-M`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
+其余参数都已接线：`-f`（重新执行自身并带 `TRZSZ-SSH-BACKGROUND=TRUE`，等于 `-n`）、`--reconnect`（监督进程：去掉 `--reconnect` 重跑自己，退出后按回车重连、Ctrl+C 退出）、`-c`（cipher/kex 规格）、`-g`、`-J`、`-S`/`-O`（`check`/`exit`/`stop` 走 mux 协议，见 `src/mux.rs`）、`--relay`/`--client`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。
+
+## ControlMaster（`mux_proto.go` 332、`mux_ctrl.go` 142、`ctrl_unix.go` 466）
+
+🟡 `src/mux.rs` 只做了“跟已存在的 master 说话”那半：`PROTOCOL.mux` 的 4 字节长度前缀封包（256KB 上限）、`MSG_HELLO` 版本交换（version 4）、`alive-check`/`terminate`/`stop-listening` 与 `S_ALIVE`/`S_OK`/`S_FAILURE` 回复解析；`-O check|exit|stop` ＋`-S`/`-o ControlPath`（`%C` 等 token 展开 + `~`）已接线，退出码 101 对齐 Go `kExitCodeToolsError`；Windows 上直接报不支持（无 unix socket）。
+**缺** `-M`（起 master）、`C_NEW_SESSION`/`C_PROXY`/转发那一堆、`connectViaControl` 的 OpenSSH `NewControlClientConn`，以及 `-O` 其它子命令交给本机 `ssh` 的路径。
