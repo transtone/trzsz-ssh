@@ -22,6 +22,17 @@ pub struct ResolvedHost {
     pub proxy_command: Option<String>,
     /// `ForwardAgent yes|no` from the config, when it says anything.
     pub forward_agent: Option<bool>,
+    /// `Password` (or `PasswordCommand` output) from the extended config.
+    pub password: Option<String>,
+    /// `ServerAliveInterval` in seconds, 0 when the config says nothing.
+    pub server_alive_interval: u64,
+    /// `ServerAliveCountMax`, russh's default of 3 otherwise.
+    pub server_alive_count_max: usize,
+    /// X11 forwarding knobs, straight from the config (`-o` applied later).
+    pub x11_forward: Option<String>,
+    pub x11_trusted: Option<String>,
+    pub x11_timeout: Option<String>,
+    pub xauth_location: Option<String>,
 }
 
 impl ResolvedHost {
@@ -35,6 +46,21 @@ impl ResolvedHost {
 /// file usually contains options meant for OpenSSH.
 pub struct SshConfigFile {
     config: ssh2_config::SshConfig,
+    /// Go `ExConfigPath` (default `~/.ssh/password`): an ssh_config-format file
+    /// whose values win over the main config — that is where saved passwords and
+    /// per-host overrides live.
+    extra: Option<ssh2_config::SshConfig>,
+    /// tssh's own keys inside an ssh_config, written as `#!! key value` so
+    /// OpenSSH ignores them (Go parses these with its own config fork).
+    ext: Vec<ExtValue>,
+}
+
+/// One `#!! key value` line and the `Host` pattern it belongs to.
+#[derive(Debug, Clone)]
+struct ExtValue {
+    pattern: String,
+    key: String,
+    value: String,
 }
 
 impl SshConfigFile {
@@ -54,24 +80,89 @@ impl SshConfigFile {
             return Ok(Self::empty());
         }
 
-        let mut reader = BufReader::new(
-            std::fs::File::open(&file)
-                .with_context(|| format!("open config file [{}]", file.display()))?,
-        );
-        let config = ssh2_config::SshConfig::default()
-            .parse(
-                &mut reader,
-                ssh2_config::ParseRule::ALLOW_UNKNOWN_FIELDS
-                    | ssh2_config::ParseRule::ALLOW_UNSUPPORTED_FIELDS,
-            )
-            .map_err(|e| anyhow!("parse config file [{}]: {e}", file.display()))?;
-        Ok(Self { config })
+        Ok(Self {
+            config: parse_config_file(&file)?,
+            extra: None,
+            ext: parse_ext_values(&file),
+        })
     }
 
     pub fn empty() -> Self {
         Self {
             config: ssh2_config::SshConfig::default(),
+            extra: None,
+            ext: Vec::new(),
         }
+    }
+
+    /// Loads the extended file too: its values win, like Go's `getExConfig`.
+    pub fn with_extra(mut self, path: Option<&std::path::Path>) -> Self {
+        let Some(path) = path else {
+            return self;
+        };
+        if !path.is_file() {
+            return self;
+        }
+        match parse_config_file(path) {
+            Ok(config) => self.extra = Some(config),
+            Err(err) => eprintln!("tssh: {err}"),
+        }
+        self.ext.extend(parse_ext_values(path));
+        self
+    }
+
+    /// The extended file's parameters for an alias, if any.
+    fn query_extra(&self, alias: &str) -> Option<ssh2_config::HostParams> {
+        self.extra.as_ref().map(|config| config.query(alias))
+    }
+
+    /// A `#!! key value` line for this alias, the last match wins.
+    pub fn ext_value(&self, alias: &str, key: &str) -> Option<String> {
+        let wanted = key.to_ascii_lowercase();
+        let mut found = None;
+        for entry in &self.ext {
+            if entry.key.to_ascii_lowercase() != wanted || !host_matches(&entry.pattern, alias) {
+                continue;
+            }
+            if !entry.value.trim().is_empty() {
+                found = Some(entry.value.clone());
+            }
+        }
+        found
+    }
+
+    /// The `#!!` secret trio: `enc<Key>`, `<Key>Command`, then the plain value.
+    fn ext_secret(&self, alias: &str, key: &str) -> Option<String> {
+        if let Some(encoded) = self.ext_value(alias, &format!("enc{key}")) {
+            match crate::secret::decode(&encoded) {
+                Ok(secret) if !secret.is_empty() => return Some(secret),
+                Ok(_) => {}
+                Err(err) => eprintln!("tssh: decode enc{key} failed: {err}"),
+            }
+        }
+        if let Some(secret) = self
+            .ext_value(alias, &format!("{key}Command"))
+            .and_then(|command| run_command_output(&command))
+        {
+            return Some(secret);
+        }
+        self.ext_value(alias, key).filter(|value| !value.is_empty())
+    }
+
+    /// Go `getExOptionConfig`: an `-o key=value` first, then the value the
+    /// extended config gives this alias. That is how `Expect*`, `UdpMode` and
+    /// friends are read.
+    pub fn ex_option(&self, alias: &str, args: &Args, key: &str) -> Option<String> {
+        let from_option = args.option.iter().find_map(|option| {
+            let (name, value) = option.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case(key)
+                .then(|| value.trim().to_string())
+        });
+        from_option.or_else(|| {
+            let extra = self.query_extra(alias)?;
+            unsupported(&extra, key)
+        })
     }
 
     /// Every `Host` name in the file, in order, without wildcards.
@@ -154,6 +245,7 @@ impl SshConfigFile {
 
         // Is the destination an alias? `ssh` asks the config for it either way;
         // for a bare host the config usually has no matching Host block.
+        let extra = self.query_extra(&parsed.host);
         let params = self.query(&parsed.host);
 
         let mut overrides = Overrides::default();
@@ -174,35 +266,80 @@ impl SshConfigFile {
         }
 
         let alias = parsed.host.clone();
+        // Go `getOptionConfig`: an `-o key=value` beats both config files.
+        let from_option = |key: &str| {
+            args.option.iter().find_map(|option| {
+                let (name, value) = option.split_once('=')?;
+                name.trim()
+                    .eq_ignore_ascii_case(key)
+                    .then(|| value.trim().to_string())
+            })
+        };
+        let pick_str = |from_extra: Option<String>, from_main: Option<String>| {
+            from_extra.filter(|v| !v.is_empty()).or(from_main)
+        };
         let host_name = overrides
             .host_name
             .clone()
-            .or_else(|| params.host_name.clone())
+            .or_else(|| {
+                pick_str(
+                    extra.as_ref().and_then(|e| e.host_name.clone()),
+                    params.host_name.clone(),
+                )
+            })
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| alias.clone());
         let user = overrides
             .user
             .clone()
             .or(parsed.user.clone())
-            .or_else(|| params.user.clone())
+            .or_else(|| {
+                pick_str(
+                    extra.as_ref().and_then(|e| e.user.clone()),
+                    params.user.clone(),
+                )
+            })
             .or_else(current_user)
             .ok_or_else(|| anyhow!("cannot determine the login user"))?;
-        let port = overrides.port.or(parsed.port).or(params.port).unwrap_or(22);
+        let port = overrides
+            .port
+            .or(parsed.port)
+            .or_else(|| extra.as_ref().and_then(|e| e.port))
+            .or(params.port)
+            .unwrap_or(22);
+        let extra_identity = extra
+            .as_ref()
+            .and_then(|e| e.identity_file.clone())
+            .unwrap_or_default();
         let identity_files = if overrides.identity_files.is_empty() {
-            params
-                .identity_file
-                .clone()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|path| {
-                    expand_home(Path::new(&expand_tokens(
-                        &path.to_string_lossy(),
-                        &host_name,
-                        port,
-                        &user,
-                    )))
-                })
-                .collect()
+            if !extra_identity.is_empty() {
+                extra_identity
+                    .into_iter()
+                    .map(|path| {
+                        expand_home(Path::new(&expand_tokens(
+                            &path.to_string_lossy(),
+                            &host_name,
+                            port,
+                            &user,
+                        )))
+                    })
+                    .collect()
+            } else {
+                params
+                    .identity_file
+                    .clone()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|path| {
+                        expand_home(Path::new(&expand_tokens(
+                            &path.to_string_lossy(),
+                            &host_name,
+                            port,
+                            &user,
+                        )))
+                    })
+                    .collect()
+            }
         } else {
             overrides.identity_files.clone()
         };
@@ -216,17 +353,54 @@ impl SshConfigFile {
             proxy_jump: overrides
                 .proxy_jump
                 .clone()
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ProxyJump")))
                 .or_else(|| unsupported(&params, "ProxyJump")),
             proxy_command: overrides
                 .proxy_command
                 .clone()
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ProxyCommand")))
                 .or_else(|| unsupported(&params, "ProxyCommand")),
-            forward_agent: unsupported(&params, "ForwardAgent").map(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "yes" | "true" | "on" | "1"
-                )
-            }),
+            server_alive_interval: from_option("ServerAliveInterval")
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or_else(|| server_alive_seconds(&extra, &params, "ServerAliveInterval")),
+            server_alive_count_max: from_option("ServerAliveCountMax")
+                .and_then(|value| value.parse::<usize>().ok())
+                .filter(|count| *count > 0)
+                .unwrap_or_else(|| server_alive_count(&extra, &params)),
+            password: extra
+                .as_ref()
+                .and_then(|e| secret_option(e, "Password"))
+                .or_else(|| self.ext_secret(&parsed.host, "Password")),
+            forward_agent: extra
+                .as_ref()
+                .and_then(|e| unsupported(e, "ForwardAgent"))
+                .or_else(|| unsupported(&params, "ForwardAgent"))
+                .map(|value| {
+                    matches!(
+                        value.trim().to_ascii_lowercase().as_str(),
+                        "yes" | "true" | "on" | "1"
+                    )
+                }),
+            x11_forward: from_option("ForwardX11")
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ForwardX11")))
+                .or_else(|| unsupported(&params, "ForwardX11")),
+            x11_trusted: from_option("ForwardX11Trusted")
+                .or_else(|| {
+                    extra
+                        .as_ref()
+                        .and_then(|e| unsupported(e, "ForwardX11Trusted"))
+                })
+                .or_else(|| unsupported(&params, "ForwardX11Trusted")),
+            x11_timeout: from_option("ForwardX11Timeout")
+                .or_else(|| {
+                    extra
+                        .as_ref()
+                        .and_then(|e| unsupported(e, "ForwardX11Timeout"))
+                })
+                .or_else(|| unsupported(&params, "ForwardX11Timeout")),
+            xauth_location: from_option("XAuthLocation")
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "XAuthLocation")))
+                .or_else(|| unsupported(&params, "XAuthLocation")),
         })
     }
 }
@@ -277,15 +451,19 @@ impl Overrides {
 
 /// Keys `ssh2-config` does not model (`ProxyJump` / `ProxyCommand`) are kept in
 /// `unsupported_fields` as the tokenized words of the line; join them back.
+/// A key `ssh2-config` does not model, from either bucket it keeps them in:
+/// `unsupported_fields` holds keys it knows but cannot use, `ignored_fields` the
+/// ones it has never heard of (`ForwardAgent`, `Password`, `ExpectCount`, …).
 fn unsupported(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
-    // `ssh2-config` stores these keys lowercased (`proxycommand`).
     let wanted = key.to_ascii_lowercase();
-    params
-        .unsupported_fields
-        .iter()
-        .find(|(name, _)| name.to_ascii_lowercase() == wanted)
-        .map(|(_, words)| words.join(" "))
-        .filter(|value| !value.trim().is_empty())
+    let lookup = |fields: &std::collections::HashMap<String, Vec<String>>| {
+        fields
+            .iter()
+            .find(|(name, _)| name.to_ascii_lowercase() == wanted)
+            .map(|(_, words)| words.join(" "))
+            .filter(|value| !value.trim().is_empty())
+    };
+    lookup(&params.unsupported_fields).or_else(|| lookup(&params.ignored_fields))
 }
 
 fn current_user() -> Option<String> {
@@ -398,4 +576,263 @@ fn expand_tokens(path: &str, host: &str, port: u16, user: &str) -> String {
         }
     }
     out
+}
+
+/// `ServerAliveInterval` seconds from the extended config, then the main one.
+fn server_alive_seconds(
+    extra: &Option<ssh2_config::HostParams>,
+    params: &ssh2_config::HostParams,
+    key: &str,
+) -> u64 {
+    let from_extra = extra.as_ref().and_then(|e| unsupported(e, key));
+    from_extra
+        .or_else(|| unsupported(params, key))
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// `ServerAliveCountMax`, russh's default of 3 when unset.
+fn server_alive_count(
+    extra: &Option<ssh2_config::HostParams>,
+    params: &ssh2_config::HostParams,
+) -> usize {
+    let value = extra
+        .as_ref()
+        .and_then(|e| unsupported(e, "ServerAliveCountMax"))
+        .or_else(|| unsupported(params, "ServerAliveCountMax"));
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(3)
+}
+
+/// Go `getSecretConfig`: `enc<Key>` (decoded), then `<Key>Command` output, then
+/// the plain `<Key>` value.
+pub fn secret_option(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
+    if let Some(encoded) = unsupported(params, &format!("enc{key}")) {
+        match crate::secret::decode(&encoded) {
+            Ok(secret) if !secret.is_empty() => return Some(secret),
+            Ok(_) => {}
+            Err(err) => eprintln!("tssh: decode enc{key} failed: {err}"),
+        }
+    }
+    if let Some(secret) = run_secret_command(params, &format!("{key}Command")) {
+        let secret = secret.trim().to_string();
+        if !secret.is_empty() {
+            return Some(secret);
+        }
+    }
+    unsupported(params, key).filter(|value| !value.is_empty())
+}
+
+/// Go `convertSshTime`: `30s`, `5m`, `2h`, `3d`, `1w` (and combinations such as
+/// `1h30m`) into seconds.
+pub fn parse_ssh_time(text: &str) -> Result<u32> {
+    if text.is_empty() {
+        anyhow::bail!("empty time string");
+    }
+    let bytes = text.as_bytes();
+    let mut total: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if start == i {
+            anyhow::bail!("invalid char '{}' at position {i}", bytes[i] as char);
+        }
+        let value: u32 = text[start..i]
+            .parse()
+            .map_err(|_| anyhow!("value overflow at position {start}"))?;
+        let multiplier: u32 = match bytes.get(i) {
+            None => 1,
+            Some(b's' | b'S') => {
+                i += 1;
+                1
+            }
+            Some(b'm' | b'M') => {
+                i += 1;
+                60
+            }
+            Some(b'h' | b'H') => {
+                i += 1;
+                60 * 60
+            }
+            Some(b'd' | b'D') => {
+                i += 1;
+                24 * 60 * 60
+            }
+            Some(b'w' | b'W') => {
+                i += 1;
+                7 * 24 * 60 * 60
+            }
+            Some(other) => anyhow::bail!("invalid time unit '{}'", *other as char),
+        };
+        let scaled = value
+            .checked_mul(multiplier)
+            .ok_or_else(|| anyhow!("time value overflow"))?;
+        total = total
+            .checked_add(scaled)
+            .ok_or_else(|| anyhow!("total seconds overflow"))?;
+    }
+    Ok(total)
+}
+
+/// Collects `#!! key value` lines with the `Host` patterns they follow.
+fn parse_ext_values(path: &Path) -> Vec<ExtValue> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#!!") {
+            let mut words = rest.trim().splitn(2, char::is_whitespace);
+            let key = words.next().unwrap_or_default().trim();
+            let value = words.next().unwrap_or_default().trim();
+            if key.is_empty() || value.is_empty() {
+                continue;
+            }
+            for pattern in &patterns {
+                values.push(ExtValue {
+                    pattern: pattern.clone(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+            continue;
+        }
+        if trimmed.len() > 5 && trimmed[..5].eq_ignore_ascii_case("host ") {
+            patterns = trimmed[5..]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("match all") {
+            patterns = vec!["*".to_string()];
+        }
+    }
+    values
+}
+
+/// Does an ssh_config `Host` pattern cover this alias?
+fn host_matches(pattern: &str, alias: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let Ok(regex) = regex_lite::Regex::new(&format!(
+        "^(?i){}$",
+        crate::expect::wildcard_to_regexp(pattern)
+    )) else {
+        return pattern.eq_ignore_ascii_case(alias);
+    };
+    regex.is_match(alias)
+}
+
+/// Parses one ssh_config file, tolerating keys meant for OpenSSH.
+fn parse_config_file(path: &Path) -> Result<ssh2_config::SshConfig> {
+    let mut reader = BufReader::new(
+        std::fs::File::open(path)
+            .with_context(|| format!("open config file [{}]", path.display()))?,
+    );
+    ssh2_config::SshConfig::default()
+        .parse(
+            &mut reader,
+            ssh2_config::ParseRule::ALLOW_UNKNOWN_FIELDS
+                | ssh2_config::ParseRule::ALLOW_UNSUPPORTED_FIELDS,
+        )
+        .map_err(|e| anyhow!("parse config file [{}]: {e}", path.display()))
+}
+
+/// Go `<key>Command`: run the command and take its stdout, trimmed. That is how
+/// `PasswordCommand` fetches a secret from a password manager.
+fn run_secret_command(params: &ssh2_config::HostParams, key: &str) -> Option<String> {
+    run_command_output(&unsupported(params, key)?)
+}
+
+/// Runs a command line and returns its stdout, trimmed.
+fn run_command_output(command: &str) -> Option<String> {
+    let argv = crate::winargs::split_command_line(command).ok()?;
+    let (program, args) = argv.split_first()?;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        eprintln!("tssh: [{command}] failed: {}", output.status);
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod secret_config_tests {
+    use super::*;
+    use crate::args::Args;
+
+    fn temp_file(name: &str, content: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tssh-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// `encPassword` in the extended config is decoded, and `PasswordCommand`
+    /// runs, in Go's order (`getSecretConfig`).
+    #[test]
+    fn an_encoded_password_is_decoded_from_the_extended_config() {
+        let encoded = crate::secret::encode(b"s3cret").expect("encode");
+        let main = temp_file(
+            "config",
+            "Host encoded\n    HostName 192.0.2.1\n    User dev\n",
+        );
+        let extra = temp_file(
+            "password",
+            &format!("Host encoded\n    encPassword {encoded}\n"),
+        );
+        let config = SshConfigFile::load(Some(main.to_str().unwrap()))
+            .unwrap()
+            .with_extra(Some(&extra));
+        let host = config
+            .resolve("encoded", &Args::default())
+            .expect("resolve");
+        assert_eq!(host.password.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn a_password_command_is_used_when_there_is_no_encoded_value() {
+        let main = temp_file("config2", "Host cmd\n    HostName 192.0.2.2\n");
+        let extra = temp_file(
+            "password2",
+            "Host cmd\n    PasswordCommand echo from-command\n",
+        );
+        let config = SshConfigFile::load(Some(main.to_str().unwrap()))
+            .unwrap()
+            .with_extra(Some(&extra));
+        let host = config.resolve("cmd", &Args::default()).expect("resolve");
+        assert_eq!(host.password.as_deref(), Some("from-command"));
+    }
+
+    #[test]
+    fn a_plain_password_still_works() {
+        let main = temp_file("config3", "Host plain\n    HostName 192.0.2.3\n");
+        let extra = temp_file("password3", "Host plain\n    Password plain-text\n");
+        let config = SshConfigFile::load(Some(main.to_str().unwrap()))
+            .unwrap()
+            .with_extra(Some(&extra));
+        let host = config.resolve("plain", &Args::default()).expect("resolve");
+        assert_eq!(host.password.as_deref(), Some("plain-text"));
+    }
 }

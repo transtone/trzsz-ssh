@@ -5,6 +5,8 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+use anyhow::Context;
+
 use tssh::args::Args;
 use tssh::config::SshConfigFile;
 use tssh::session::{self, SessionOptions};
@@ -26,6 +28,15 @@ fn main() -> ExitCode {
         println!("{}", version::detailed());
         return ExitCode::SUCCESS;
     }
+    if args.enc_secret {
+        return match encode_secret() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("tssh: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     match run(args) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
@@ -36,7 +47,41 @@ fn main() -> ExitCode {
     }
 }
 
+/// Go `execEncodeSecret`: ask once and print the encoded value.
+fn encode_secret() -> anyhow::Result<()> {
+    use std::io::Write;
+    let mut stderr = std::io::stderr();
+    write!(stderr, "Password or secret to be encoded: ")?;
+    stderr.flush()?;
+    let secret = rpassword::read_password().context("read the secret")?;
+    if secret.is_empty() {
+        anyhow::bail!("empty password or secret");
+    }
+    let encoded = tssh::secret::encode(secret.as_bytes())?;
+    println!("Encoded secret for configuration: {encoded}");
+    Ok(())
+}
+
+fn run_new_host(args: &Args) -> anyhow::Result<i32> {
+    let default = args.config_file.as_deref().map(std::path::Path::new);
+    let (host, login) = tssh::newhost::run(default)?;
+    if login {
+        // Log straight into the new alias, using the config we just wrote.
+        let mut args = args.clone();
+        args.new_host = false;
+        args.destination = Some(host.alias.clone());
+        args.config_file = Some(host.config_path.display().to_string());
+        return run(args);
+    }
+    Ok(0)
+}
+
 fn run(args: Args) -> anyhow::Result<i32> {
+    // `--new-host` is a standalone tool: prompt, write the config, maybe log in.
+    if args.new_host {
+        return run_new_host(&args);
+    }
+
     // `~/.tssh.conf` first: it can name the ssh config file, the language and the
     // picker's look, all of which the rest of the startup asks for.
     let user_config = tssh::userconf::global();
@@ -52,7 +97,9 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 .ssh_config_path()
                 .map(|path| path.to_string_lossy().into_owned())
         });
-        SshConfigFile::load(file.as_deref())?
+        // Go `ExConfigPath`: an ssh_config-format file whose values win over
+        // the main config (saved passwords, per-host overrides).
+        SshConfigFile::load(file.as_deref())?.with_extra(user_config.ex_config_path().as_deref())
     };
 
     if args.list_hosts {
@@ -93,6 +140,10 @@ fn run(args: Args) -> anyhow::Result<i32> {
     if args.debug {
         eprintln!("tssh: resolved {}", host.target());
         eprintln!("tssh: identity files {:?}", host.identity_files);
+        if host.password.is_some() {
+            // The value itself is never printed.
+            eprintln!("tssh: password taken from the extended config");
+        }
         if let Some(jump) = &host.proxy_jump {
             eprintln!("tssh: proxy jump {jump}");
         }
@@ -120,6 +171,23 @@ fn run(args: Args) -> anyhow::Result<i32> {
             &remote_forwards,
         )
         .await?;
+
+        // Installing a tool replaces the session entirely (Go `execInstall*`).
+        if args.install_trzsz || args.install_tsshd {
+            let tool = if args.install_trzsz {
+                tssh::install::Tool::Trzsz
+            } else {
+                tssh::install::Tool::Tsshd
+            };
+            let mut connection = connection;
+            return match tssh::install::install(&mut connection, &args, tool).await {
+                Ok(()) => Ok(0),
+                Err(err) => {
+                    eprintln!("tssh: {err}");
+                    Ok(1)
+                }
+            };
+        }
 
         // `-W` borrows stdin and stdout for the channel, so nothing else runs.
         if let Some(target) = &args.stdio_forward {
@@ -153,6 +221,18 @@ fn run(args: Args) -> anyhow::Result<i32> {
                 forward_agent: (args.forward_agent || options.forward_agent)
                     && !args.no_forward_agent,
                 subsystem: args.subsystem,
+                expect: tssh::expect::ExpectConfig::from_lookup(|key| {
+                    config.ex_option(&destination, &args, key)
+                }),
+                // `-X` and `ForwardX11 yes` both turn forwarding on; `-Y` is
+                // trusted forwarding, and `ForwardX11Trusted` decides otherwise.
+                x11_forward: (args.x11_forward
+                    || tssh::x11::config_wants_forward(host.x11_forward.as_deref()))
+                    && !args.no_x11_forward,
+                x11_trusted: args.x11_trusted,
+                x11_trusted_config: host.x11_trusted.clone(),
+                x11_timeout: host.x11_timeout.clone(),
+                xauth_location: host.xauth_location.clone(),
                 ..SessionOptions::new()
             },
         )

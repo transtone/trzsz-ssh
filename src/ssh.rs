@@ -49,6 +49,10 @@ pub struct ConnectOptions {
     pub proxy_command: Option<String>,
     /// `-A` or `ForwardAgent yes`: serve the ssh agent to the remote side.
     pub forward_agent: bool,
+    /// `ServerAliveInterval` seconds; 0 disables the keepalive.
+    pub server_alive_interval: u64,
+    /// `ServerAliveCountMax`: unanswered keepalives before giving up.
+    pub server_alive_count_max: usize,
 }
 
 impl ConnectOptions {
@@ -63,10 +67,12 @@ impl ConnectOptions {
                 .map(|path| crate::config::expand_home(path))
                 .collect(),
             host_key_policy,
-            password: None,
+            password: host.password.clone(),
             proxy_jump: host.proxy_jump.clone(),
             proxy_command: host.proxy_command.clone(),
             forward_agent: host.forward_agent.unwrap_or(false),
+            server_alive_interval: host.server_alive_interval,
+            server_alive_count_max: host.server_alive_count_max,
         }
     }
 }
@@ -112,6 +118,26 @@ impl client::Handler for ClientHandler {
     }
 
     /// `-A`: the server opened an agent channel; hand it the local agent.
+    /// `-X`/`-Y`: the server opened an X11 channel; rewrite the cookie and
+    /// pipe it to the local X server.
+    async fn server_channel_open_x11(
+        &mut self,
+        channel: russh::Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut russh::client::Session,
+    ) -> Result<(), Self::Error> {
+        match crate::x11::current() {
+            Some(session) => {
+                tokio::spawn(Arc::clone(session).serve(channel));
+            }
+            None => {
+                let _ = channel.close().await;
+            }
+        }
+        Ok(())
+    }
+
     async fn server_channel_open_agent_forward(
         &mut self,
         channel: russh::Channel<Msg>,
@@ -190,6 +216,11 @@ impl SshConnection {
         let jumps = jump_targets(options, config_file)?;
 
         let client_config = Arc::new(client::Config {
+            // `ServerAliveInterval` keepalives, like Go's keep-alive goroutine
+            // (minus the RTT title, which needs a timed request of our own).
+            keepalive_interval: (options.server_alive_interval > 0)
+                .then(|| std::time::Duration::from_secs(options.server_alive_interval)),
+            keepalive_max: options.server_alive_count_max.max(1),
             inactivity_timeout: None,
             ..Default::default()
         });

@@ -274,7 +274,6 @@ impl Args {
         check(self.background, "-f");
         check(self.cipher_spec.is_some(), "-c");
         check(self.proxy_jump.is_some(), "-J/ProxyJump");
-        check(self.x11_forward || self.x11_trusted, "-X/-Y");
         check(self.control_master, "-M");
         check(self.control_path.is_some(), "-S");
         check(self.control_cmd.is_some(), "-O");
@@ -292,14 +291,6 @@ impl Args {
         check(self.tsshd_path.is_some(), "--tsshd-path");
         check(self.tsshd_port.is_some(), "--tsshd-port");
         check(self.new_host, "--new-host");
-        check(self.enc_secret, "--enc-secret");
-        check(self.install_trzsz, "--install-trzsz");
-        check(self.install_tsshd, "--install-tsshd");
-        check(self.install_path.is_some(), "--install-path");
-        check(self.trzsz_version.is_some(), "--trzsz-version");
-        check(self.trzsz_bin_path.is_some(), "--trzsz-bin-path");
-        check(self.tsshd_version.is_some(), "--tsshd-version");
-        check(self.tsshd_bin_path.is_some(), "--tsshd-bin-path");
         flags
     }
 }
@@ -348,12 +339,14 @@ mod tests {
 
     #[test]
     fn reports_unimplemented_flags() {
-        // -L/-R/-D/-W/-N are implemented now; -X still is not.
+        // -L/-R/-D/-W/-N/-X are implemented now; -M still is not.
         let args = Args::parse_from(["tssh", "-X", "web01"]);
-        assert_eq!(args.unimplemented_flags(), vec!["-X/-Y"]);
+        assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-L", "8080:localhost:80", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
         let args = Args::parse_from(["tssh", "-N", "-D", "1080", "web01"]);
         assert!(args.unimplemented_flags().is_empty());
+        let args = Args::parse_from(["tssh", "-M", "web01"]);
+        assert_eq!(args.unimplemented_flags(), vec!["-M"]);
     }
 }

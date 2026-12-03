@@ -32,10 +32,22 @@ pub struct SessionOptions {
     pub forward_agent: bool,
     /// `-s`: the command is a subsystem name.
     pub subsystem: bool,
+    /// `Expect*` interactions, run once the shell has started.
+    pub expect: Option<crate::expect::ExpectConfig>,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
     pub upload_files: Vec<String>,
     /// `--download-path`: where received files go.
     pub download_path: Option<String>,
+    /// `-X`, or `ForwardX11 yes`.
+    pub x11_forward: bool,
+    /// `-Y`.
+    pub x11_trusted: bool,
+    /// `ForwardX11Trusted` when `-Y` was not given.
+    pub x11_trusted_config: Option<String>,
+    /// `ForwardX11Timeout`.
+    pub x11_timeout: Option<String>,
+    /// `XAuthLocation`.
+    pub xauth_location: Option<String>,
 }
 
 impl SessionOptions {
@@ -51,7 +63,7 @@ impl SessionOptions {
 /// Opens the pty (unless disabled), runs the shell or the command, and pumps
 /// both directions until the channel closes.
 pub async fn run(
-    connection: SshConnection,
+    mut connection: SshConnection,
     command: Option<String>,
     options: SessionOptions,
 ) -> Result<i32> {
@@ -75,6 +87,18 @@ pub async fn run(
             }
             Err(err) => eprintln!("tssh: agent forwarding refused: {err}"),
         }
+    }
+
+    // `-X`/`-Y`: ask the server to forward X11, and serve the channels it opens.
+    if options.x11_forward || options.x11_trusted {
+        let request = crate::x11::Request {
+            x11_forward: options.x11_forward,
+            x11_trusted: options.x11_trusted,
+            forward_x11_trusted: options.x11_trusted_config.as_deref(),
+            forward_x11_timeout: options.x11_timeout.as_deref(),
+            xauth_location: options.xauth_location.as_deref(),
+        };
+        let _ = crate::x11::setup(&connection.channel, &request).await;
     }
 
     let (cols, rows) = terminal_size();
@@ -109,6 +133,12 @@ pub async fn run(
                 .await
                 .context("request shell")?,
         }
+    }
+
+    // Go xecExpectInteractions: answer the login prompts before the session
+    // takes over the terminal.
+    if let Some(expect) = options.expect.clone() {
+        crate::expect::run(&mut connection.channel, &expect).await;
     }
 
     let raw = want_pty && stdin_is_tty && crossterm::terminal::enable_raw_mode().is_ok();

@@ -26,19 +26,20 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | CLI 参数 | `args.go` (166)、`cmd/tssh/main.go` (39) | ✅ ssh 兼容参数 + tssh 扩展都能解析；未实现的参数明确报错 | `src/args.rs`、`src/bin/tssh.rs` |
 | 版本 | `version.go` (83) | ✅ | `src/version.rs` |
 | ssh_config | `config.go` (857)、`effective_config.go` (132) | 🟡 `Host`/通配/`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`、`-F/-o/-p/-l/-i`；详情面板展示该主机实际声明的选项。**缺 `Include`、`Match`、`CanonicalizeHostname`、证书文件** | `src/config.rs` |
-| `~/.tssh.conf` | `config.go` 的一部分、`tokens.go` (256)、`env.go` (148) | 🟡 已解析并接线：`Language`、`ConfigPath`、`PromptPageSize`、`PromptCursorIcon`、`PromptSelectedIcon`、`PromptDetailItems`、`PromptThemeColors`、`DefaultUploadPath`、`DefaultDownloadPath`、`AllowedAutoUploadDirs`、`DragFileUploadCommand`、`ProgressColorPair`、`ZmodemAutoRename`。**缺 `ExConfigPath`（`~/.ssh/password`）、`SetTerminalTitle`、`FuzzyHostSelection`、`UseOpenSSHConfig`、`PromptDefaultMode`、`PromptSearchPointer`、`CustomDnsServer`** | `src/userconf.rs` |
-| 连接 / 登录 | `ssh.go` (408)、`login.go` (853)、`comm.go` (612)、`main.go` (531) | 🟡 TCP、exec/shell/**`-s` 子系统**、pty、resize（unix SIGWINCH / win 轮询）、退出码、`ProxyJump` 链、`ProxyCommand`、`~` 转义控制台、请求被拒时立即报错退出。**缺 `-f` 后台、`--reconnect`、UDP 编排** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs`、`src/escape.rs` |
+| `~/.tssh.conf` | `config.go` 的一部分、`tokens.go` (256)、`env.go` (148) | 🟡 已解析并接线：`Language`、`ConfigPath`、`PromptPageSize`、`PromptCursorIcon`、`PromptSelectedIcon`、`PromptDetailItems`、`PromptThemeColors`、`DefaultUploadPath`、`DefaultDownloadPath`、`AllowedAutoUploadDirs`、`DragFileUploadCommand`、`ProgressColorPair`、`ZmodemAutoRename`。**缺 `SetTerminalTitle`、`FuzzyHostSelection`、`UseOpenSSHConfig`、`PromptDefaultMode`、`PromptSearchPointer`、`CustomDnsServer`** | `src/userconf.rs` |
+| `~/.ssh/password`（`ExConfigPath`） | `config.go` 的 `getExConfig` / `getSecretConfig` 部分 | 🟡 作为 ssh_config 格式的第二个文件加载，取值优先于主配置：`HostName`/`User`/`Port`/`IdentityFile`/`ProxyJump`/`ProxyCommand`/`ForwardAgent`，以及 `Password`、`PasswordCommand`（命令输出当密码）。**缺 `enc*` 加密密文解码、`--enc-secret` 工具** | `src/config.rs` |
+| 连接 / 登录 | `ssh.go` (408)、`login.go` (853)、`comm.go` (612)、`main.go` (531) | 🟡 TCP、exec/shell/**`-s` 子系统**、pty、resize（unix SIGWINCH / win 轮询）、**`ServerAliveInterval`/`ServerAliveCountMax` 心跳**（`-o` 优先于配置）、退出码、`ProxyJump` 链、`ProxyCommand`、`~` 转义控制台、请求被拒时立即报错退出。**缺 `-f` 后台、`--reconnect`、UDP 编排** | `src/ssh.rs`、`src/session.rs`、`src/proxy.rs`、`src/escape.rs` |
 | 认证 | `auth_method.go` (470)、`keys.go` (514)、`agent*.go` (211)、`algos.go` (146)、`otp.go` (66)、`krb5.go` (115)、`internal/krb5` (224) | 🟡 `-i`/`~/.ssh/id_*`（多条目 + `%d/%h/%p/%r/%u`）、agent（Unix socket / Windows 命名管道）、**keyboard-interactive（2FA/OTP 提示）**、密码、**`-A`/`ForwardAgent` agent 转发**；只在 key 加密时才问 passphrase。**缺 证书认证、Kerberos(GSSAPI)、Pageant、passphrase 缓存** | `src/ssh.rs` |
 | 主机密钥 | `known_hosts.go` (371) | 🟡 校验 + accept-new 记录 + 变更拒绝。**缺 `--remove-host-key`、hashed 条目、`UpdateHostKeys`、`HostKeyAlias`** | `src/ssh.rs` |
 | 终端控制 | `term_unix.go` (671)、`term_windows.go` (339)、`stdio.go` (237)、`console.go` (227)、`ctrl_unix.go` (415)、`ctrl_windows.go` (56) | 🟡 见下方「终端层逐项对照」 | `src/session.rs`、`src/console.rs`、`src/escape.rs` |
 | 主机选择 TUI | `prompt.go` (644)、`internal/table` (713)、`theme.go` (288)、`lang.go` (105) | 🟡 Go `tiny` 主题对齐：提示行、`alias (host)` 行（`🧨`/`✔`）、详情面板、`/` 搜索、`?` 帮助、i18n、`PromptPageSize`/图标/颜色可配。**缺历史记录、分组标签、`table` 主题、多选与开新窗口** | `src/picker.rs`、`src/i18n.rs` |
 | 端口转发 | `forward.go` (417)、`forward_tcp.go` (339) | ✅ `-L`/`-R`/`-D`(SOCKS5)/`-W`、`-N`、`-n`、`-g`，真实服务器端到端验证 | `src/forward.rs` |
-| X11 转发 | `forward_x11.go` (257)、`xauth.go` (167) | ⬜ `-X/-Y` 仍报"未实现" | — |
+| X11 转发 | `forward_x11.go` (257)、`xauth.go` (167) | ✅ `-X`/`-Y`/`ForwardX11`/`ForwardX11Trusted`/`ForwardX11Timeout`/`XAuthLocation`：`xauth generate\|list` 取真实 cookie、发给服务器的是假 cookie、首个 X11 通道上原地改写并转发到本地 X 服务器；无 xauth 时按 Go 规则降级为假 cookie（trusted 或 Windows/macOS） | `src/x11.rs` |
 | UDP 加速 / 断线重连 | `udp.go` (600)、`forward_udp.go` (508)、`mux_proxy.go` (1043)、`mux_proto.go` (332)、`mux_master.go` (288)、`mux_ctrl.go` (142)、`attach.go` (369)、`waypipe.go` (208)、`dns.go` (632) | ⬜ 合计约 **4,100 行**，`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
 | trzsz 集成 | `trzsz.go` (165)、`tools_upload.go` (96) | ✅ pty 会话经 `TrzszFilter`（含隧道，zellij/tmux 可用）、`--upload-file`/`--download-path`/`--zmodem`/`--osc52`；`~/.tssh.conf` 的上传/下载/进度条选项已接线 | `src/session.rs`、`src/bridge.rs` |
 | 终端复用集成 | `tmgr.go` (71)、`tmgr_tmux.go` (195)、`tmgr_iterm2.go` (154)、`tmgr_wt.go` (161)、`tmuxcc.go` (210)、`notif.go` (465) | ⬜ 标题/标签、`tmux -CC`、桌面通知 | — |
-| 工具命令 | `tools.go` (496)、`tools_install.go` (600)、`tools_new_host.go` (200)、`tools_enc_secret.go` (47)、`tools_list_hosts.go` (43) | 🟡 只有 `--list-hosts`；**缺 `--install-trzsz/--install-tsshd/--new-host/--enc-secret`** | `src/bin/tssh.rs` |
-| 自动化 | `expect.go` (572) | ⬜ `--expect` | — |
+| 工具命令 | `tools.go` (496)、`tools_install.go` (600)、`tools_new_host.go` (200)、`tools_enc_secret.go` (47)、`tools_list_hosts.go` (43) | 🟡 `--list-hosts`、**`--enc-secret`**（AES-256-GCM 编码，密钥与 Go 相同，互相可解）、`enc<Key>`/`<Key>Command`/`<Key>` 三级密钥查找（`encPassword`、`ExpectSendPass` 等）。**`--install-trzsz`/`--install-tsshd`**（探测远端 `uname`、取最新版本或 `--trzsz-version`、下载或 `--trzsz-bin-path` 本地包、解包出二进制、tar 流式上传到 `--install-path`、验证 `-v`、重复执行幂等）；**`--new-host`**（逐步提示：配置路径/别名`(查重)`/主机`(解析校验)`/端口`(试连校验)`/用户/可选密码，追加 Host 块；密码写成 `#!! encPassword`，并新增 `#!!` 扩展行的解析使这些值生效）；**缺 tools 的进度条与 TUI 交互** | `src/bin/tssh.rs`、`src/secret.rs`、`src/config.rs`、`src/install.rs`、`src/newhost.rs` |
+| 自动化 | `expect.go` (572) | 🟡 `ExpectCount`/`ExpectTimeout`、`ExpectPattern*`（glob，对转义后的输出）、`ExpectRegex*`（正则，对原始字节）、`ExpectSendPass*`/`ExpectSendText*`（`\r\n\t\\`、`\|` 分段）、`ExpectSleepMS`、`ExpectPassSleep`（each/enter）；交互在 shell 启动后、raw mode 之前跑。**缺 TOTP/OTP 发送器、`ExpectCaseSend*`、捕获组** | `src/expect.rs` |
 | 平台工具 | `util_unix.go` (87)、`util_windows.go` (129)、`util_darwin.go` (132)、`internal/ssh/bcrypt_pbkdf.go` (82) | 🟡 `expand_home`、`current_user`、`isSshTmuxEnv` 未做 | `src/config.rs` |
 
 ## 终端层逐项对照（Go → Rust）
@@ -73,7 +74,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 5. 🟡 `~/.tssh.conf`（已接线常用项）→ 补 `ExConfigPath`/`SetTerminalTitle`/`FuzzyHostSelection`
 6. ⬜ `--expect`（572 行）
 7. ⬜ tools 子命令（约 1,400 行）
-8. ⬜ X11（424 行）
+8. ✅ X11（424 行）
 9. ⬜ 终端复用与通知（约 1,250 行）
 10. ⬜ Kerberos / OTP / 证书 / agent 转发（约 1,100 行）
 11. ⬜ UDP 加速、attach、mux、DNS（约 4,100 行，最大一块）
