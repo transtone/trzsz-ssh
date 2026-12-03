@@ -38,6 +38,14 @@ pub struct ResolvedHost {
     pub cipher_spec: Option<String>,
     /// `KexAlgorithms` verbatim.
     pub kex_spec: Option<String>,
+    /// `RemoteCommand` (`none` means none), tokens expand at use time.
+    pub remote_command: Option<String>,
+    /// `RequestTTY`: `auto`, `no`, `force`, `yes`, or unset.
+    pub request_tty: Option<String>,
+    /// `SendEnv` rules: `NAME`, `NAME_*`, `-NAME` to exclude.
+    pub send_env: Vec<String>,
+    /// `SetEnv` pairs, already split on the first `=`.
+    pub set_env: Vec<(String, String)>,
     /// X11 forwarding knobs, straight from the config (`-o` applied later).
     pub x11_forward: Option<String>,
     pub x11_trusted: Option<String>,
@@ -497,6 +505,17 @@ impl SshConfigFile {
             kex_spec: from_option("KexAlgorithms")
                 .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "KexAlgorithms")))
                 .or_else(|| unsupported(&params, "KexAlgorithms")),
+            // Go `parseRemoteCommand`: `none` disables it, tokens expand later.
+            remote_command: from_option("RemoteCommand")
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "RemoteCommand")))
+                .or_else(|| unsupported(&params, "RemoteCommand"))
+                .filter(|value| !value.trim().is_empty())
+                .filter(|value| !value.trim().eq_ignore_ascii_case("none")),
+            request_tty: from_option("RequestTTY")
+                .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "RequestTTY")))
+                .or_else(|| unsupported(&params, "RequestTTY")),
+            send_env: option_splits("SendEnv", &from_option, &extra, &params),
+            set_env: set_env_pairs(&from_option, &extra, &params)?,
             x11_forward: from_option("ForwardX11")
                 .or_else(|| extra.as_ref().and_then(|e| unsupported(e, "ForwardX11")))
                 .or_else(|| unsupported(&params, "ForwardX11")),
@@ -1307,4 +1326,80 @@ mod passphrase_tests {
             .expect("resolve");
         assert_eq!(host.passphrase.as_deref(), Some("from-command"));
     }
+}
+
+/// Go `getAllOptionConfigSplits` for one key: `-o` values first, then the
+/// config file's, each possibly holding a space-separated list.
+fn option_splits(
+    key: &str,
+    from_option: &impl Fn(&str) -> Option<String>,
+    extra: &Option<ssh2_config::HostParams>,
+    params: &ssh2_config::HostParams,
+) -> Vec<String> {
+    let mut values = Vec::new();
+    for value in [
+        from_option(key),
+        extra.as_ref().and_then(|e| unsupported(e, key)),
+        unsupported(params, key),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        values.extend(value.split_whitespace().map(str::to_string));
+    }
+    values
+}
+
+/// `SetEnv NAME=value NAME2=value2`; a token without `=` is an error, like Go.
+fn set_env_pairs(
+    from_option: &impl Fn(&str) -> Option<String>,
+    extra: &Option<ssh2_config::HostParams>,
+    params: &ssh2_config::HostParams,
+) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for token in option_splits("SetEnv", from_option, extra, params) {
+        let Some((name, value)) = token.split_once('=') else {
+            return Err(anyhow!("invalid SetEnv: {token}"));
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("invalid SetEnv: {token}"));
+        }
+        pairs.push((name.to_string(), value.trim().to_string()));
+    }
+    Ok(pairs)
+}
+
+/// Go `getSendEnvs`: which of the current environment variables may go to the
+/// server. Rules are matched in order, the first hit decides, `-NAME` excludes.
+pub fn send_env_values(rules: &[String]) -> Vec<(String, String)> {
+    let mut compiled: Vec<(regex_lite::Regex, bool)> = Vec::new();
+    for rule in rules {
+        let (negate, pattern) = match rule.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, rule.as_str()),
+        };
+        if pattern.is_empty() {
+            continue;
+        }
+        let expr = format!("^{}$", crate::expect::wildcard_to_regexp(pattern));
+        if let Ok(regex) = regex_lite::Regex::new(&expr) {
+            compiled.push((regex, negate));
+        }
+    }
+    if compiled.is_empty() {
+        return Vec::new();
+    }
+    let mut envs = Vec::new();
+    for (name, value) in std::env::vars() {
+        for (regex, negate) in &compiled {
+            if regex.is_match(&name) {
+                if !*negate {
+                    envs.push((name.clone(), value.clone()));
+                }
+                break;
+            }
+        }
+    }
+    envs
 }

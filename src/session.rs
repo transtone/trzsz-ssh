@@ -20,6 +20,12 @@ use crate::ssh::SshConnection;
 pub struct SessionOptions {
     pub force_tty: bool,
     pub disable_tty: bool,
+    /// `--no-tty`? no: `-o RequestTTY=auto|no|force|yes`.
+    pub request_tty: Option<String>,
+    /// `SendEnv` rules; the environment is filtered against them.
+    pub send_env: Vec<String>,
+    /// `SetEnv NAME=value` pairs, sent as-is.
+    pub set_env: Vec<(String, String)>,
     pub trzsz: bool,
     pub zmodem: bool,
     pub drag_file: bool,
@@ -97,6 +103,38 @@ fn watch_exit_signals() {
     }
 }
 
+/// Go `parseCmdAndTTY`: the tty follows `-t`/`-T`, then `RequestTTY`.
+fn want_pty(options: &SessionOptions, stdin_is_tty: bool, no_command: bool) -> Result<bool> {
+    if options.disable_tty && options.force_tty {
+        anyhow::bail!("cannot specify -t with -T");
+    }
+    if options.disable_tty {
+        return Ok(false);
+    }
+    if options.force_tty {
+        return Ok(true);
+    }
+    let request = options
+        .request_tty
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match request.as_str() {
+        "" | "auto" => Ok(stdin_is_tty && no_command),
+        "no" | "false" => Ok(false),
+        "force" => Ok(true),
+        "yes" | "true" => Ok(stdin_is_tty),
+        other => Err(anyhow::anyhow!("unknown RequestTTY option: {other}")),
+    }
+}
+
+/// Go logs a failed `env` request and carries on; servers are allowed to refuse.
+fn debug_env(action: &str, name: &str, err: russh::Error) {
+    if std::env::var("TRZSZ_DEBUG").is_ok() {
+        eprintln!("tssh: {action} env {name} failed: {err}");
+    }
+}
+
 /// Opens the pty (unless disabled), runs the shell or the command, and pumps
 /// both directions until the channel closes.
 pub async fn run(
@@ -108,7 +146,7 @@ pub async fn run(
     // the terminal must not be left in raw mode on the way out.
     watch_exit_signals();
     let stdin_is_tty = std::io::stdin().is_terminal();
-    let want_pty = !options.disable_tty && (options.force_tty || stdin_is_tty || command.is_none());
+    let want_pty = want_pty(&options, stdin_is_tty, command.is_none())?;
 
     // A queued upload only makes sense inside a pty session: the filter needs
     // the terminal to hand the file list to the remote `trz`.
@@ -141,11 +179,35 @@ pub async fn run(
         let _ = crate::x11::setup(&connection.channel, &request).await;
     }
 
+    // Go `sendAndSetEnv`: `SendEnv` filters our environment, `SetEnv` adds pairs,
+    // and both go to the server as `env` requests before the shell starts.
+    for (name, value) in crate::config::send_env_values(&options.send_env) {
+        if let Err(err) = connection.channel.set_env(false, name.clone(), value).await {
+            debug_env("send", &name, err);
+        }
+    }
+    let mut term = std::env::var("TERM").unwrap_or_default();
+    for (name, value) in &options.set_env {
+        if name == "TERM" {
+            term = value.clone();
+        }
+        if let Err(err) = connection
+            .channel
+            .set_env(false, name.clone(), value.clone())
+            .await
+        {
+            debug_env("set", name, err);
+        }
+    }
+    if term.is_empty() {
+        term = "xterm-256color".to_string();
+    }
+
     let (cols, rows) = terminal_size();
     if want_pty {
         connection
             .channel
-            .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+            .request_pty(true, term.as_str(), cols, rows, 0, 0, &[])
             .await
             .context("request pty")?;
     }
@@ -718,5 +780,41 @@ impl FilterPump {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tty_tests {
+    use super::*;
+
+    fn options(request: Option<&str>, force: bool, disable: bool) -> SessionOptions {
+        SessionOptions {
+            request_tty: request.map(str::to_string),
+            force_tty: force,
+            disable_tty: disable,
+            ..SessionOptions::new()
+        }
+    }
+
+    /// Go `parseCmdAndTTY`: `-t`/`-T` win, then `RequestTTY`, default `auto`.
+    #[test]
+    fn the_tty_follows_the_go_rules() {
+        assert!(want_pty(&options(None, false, false), true, true).unwrap());
+        // `auto` (the default) wants a pty only for a terminal with no command.
+        assert!(!want_pty(&options(None, false, false), true, false).unwrap());
+        assert!(!want_pty(&options(None, false, false), false, true).unwrap());
+        assert!(!want_pty(&options(Some("no"), false, false), true, true).unwrap());
+        assert!(want_pty(&options(Some("force"), false, false), false, false).unwrap());
+        // `yes` wants a pty whenever stdin is a terminal, command or not.
+        assert!(want_pty(&options(Some("yes"), false, false), true, false).unwrap());
+        assert!(!want_pty(&options(Some("yes"), false, false), false, false).unwrap());
+        // `-t` and `-T` together is Go's error.
+        assert!(want_pty(&options(None, true, true), true, true).is_err());
+        assert!(
+            want_pty(&options(Some("nonsense"), false, false), true, true)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown RequestTTY option")
+        );
     }
 }

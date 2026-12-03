@@ -206,7 +206,7 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
     let mut options = ConnectOptions::from_resolved(&host, policy);
     // `-N` never starts a session, so russh keeps the keep-alive there.
     options.keepalive_by_session = !args.no_command;
-    let command = command_line(&args);
+    let command = command_line(&args, &host)?;
     // Parsed before connecting, so a typo fails fast.
     let remote_binds = remote_bind_list(&args)?;
 
@@ -311,6 +311,10 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
                 x11_trusted_config: host.x11_trusted.clone(),
                 x11_timeout: host.x11_timeout.clone(),
                 xauth_location: host.xauth_location.clone(),
+                // `RequestTTY` and the environment options, straight from the config.
+                request_tty: host.request_tty.clone(),
+                send_env: host.send_env.clone(),
+                set_env: host.set_env.clone(),
                 // Go's keep-alive goroutine, with `ServerAliveAlways` and the
                 // optional round trip in the terminal title.
                 keepalive: (host.server_alive_interval > 0).then(|| tssh::keepalive::Config {
@@ -471,17 +475,41 @@ fn read_enter_or_ctrl_c() -> anyhow::Result<bool> {
     }
 }
 
-/// `[command [arguments...]]` joined the way `ssh` passes it to the remote shell.
-fn command_line(args: &Args) -> Option<String> {
+/// Go `parseRemoteCommand`: the command line wins, `RemoteCommand` fills in when
+/// there is none, and asking for both is an error (unless it is `none`).
+fn command_line(args: &Args, host: &tssh::config::ResolvedHost) -> anyhow::Result<Option<String>> {
     let mut parts = Vec::new();
     if let Some(command) = &args.command {
         parts.push(command.clone());
     }
     parts.extend(args.arguments.iter().cloned());
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" "))
+    let cli = (!parts.is_empty()).then(|| parts.join(" "));
+    match (cli, &host.remote_command) {
+        (Some(_), Some(_)) => Err(anyhow::anyhow!(
+            "cannot execute command-line and remote command"
+        )),
+        (Some(cli), None) => Ok(Some(cli)),
+        (None, Some(remote)) => {
+            // Go `expandTokens(command, param, "%CdhijkLlnpru")`.
+            let tokens = tssh::tokens::Tokens {
+                host: host.host_name.clone(),
+                port: host.port,
+                user: host.user.clone(),
+                destination: host.alias.clone(),
+                host_key_alias: None,
+                jump_host: host
+                    .proxy_jump
+                    .as_deref()
+                    .and_then(|jump| jump.split(',').next())
+                    .map(str::trim)
+                    .map(str::to_string),
+            };
+            let expanded = tokens
+                .expand(remote, &Default::default())
+                .map_err(|err| anyhow::anyhow!("expand RemoteCommand [{remote}]: {err}"))?;
+            Ok(Some(expanded))
+        }
+        (None, None) => Ok(None),
     }
 }
 
