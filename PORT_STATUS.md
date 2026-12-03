@@ -1,9 +1,11 @@
 # tssh 移植进度（Go → Rust）
 
+> **当前状态（2026-12）：阶段性收尾。** 剩余项已冻结为“下一阶段”，见文末「下一阶段」表格（N1–N12）；其中 UDP 本体依赖 `tsshd/RUST_PORT_PLAN.md`。不再继续开发，本文档用于后续接手。
+
 基线（2026-12 按 `golang/` 实测，去掉空行）：**64 个非测试文件 / 19,104 行**。
 分布：`tssh/` 18,046、`internal/` 1,019、`cmd/` 39。
 
-Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注释与单元测试）。
+Rust 侧（仓库根，`src/` 含模块与单元测试）：**32 个文件 / 13,823 行**（含中英文案、注释与单元测试）。
 
 仓库现在是纯 Rust 分支：crate 在根目录，Go 源码作为参考保留在本地 `golang/`（已被 git 忽略）。
 
@@ -81,10 +83,40 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 
 ## 仍未实现的参数（`src/args.rs` 的 `unimplemented_flags`，带了就报错退出）
 
-`-M`、`--dns`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
+- `-M`、`--udp/--kcp/--quic/--attach`、`--tsshd-path`、`--tsshd-port`。
 其余参数都已接线：`-f`（重新执行自身并带 `TRZSZ-SSH-BACKGROUND=TRUE`，等于 `-n`）、`--reconnect`（监督进程：去掉 `--reconnect` 重跑自己，退出后按回车重连、Ctrl+C 退出）、`-c`（cipher/kex 规格）、`-g`、`-J`、`-S`/`-O`（`check`/`exit`/`stop` 走 mux 协议，见 `src/mux.rs`）、`--relay`/`--client`、`--zmodem`、`--tracelog`、`--remove-host-key`、`--new-host`（曾经被误拦，已放行）。
 
 ## ControlMaster（`mux_proto.go` 332、`mux_ctrl.go` 142、`ctrl_unix.go` 466）
 
 🟡 `src/mux.rs` 只做了“跟已存在的 master 说话”那半：`PROTOCOL.mux` 的 4 字节长度前缀封包（256KB 上限）、`MSG_HELLO` 版本交换（version 4）、`alive-check`/`terminate`/`stop-listening` 与 `S_ALIVE`/`S_OK`/`S_FAILURE` 回复解析；`-O check|exit|stop` ＋`-S`/`-o ControlPath`（`%C` 等 token 展开 + `~`）已接线，退出码 101 对齐 Go `kExitCodeToolsError`；Windows 上直接报不支持（无 unix socket）。
 **缺** `-M`（起 master）、`C_NEW_SESSION`/`C_PROXY`/转发那一堆、`connectViaControl` 的 OpenSSH `NewControlClientConn`，以及 `-O` 其它子命令交给本机 `ssh` 的路径。
+
+## 下一阶段（2026-12 决定：**暂不做**，先记录）
+
+以下都是“能做但当前不做”的项。每项写清：现状、为什么现在不做、开工前提、粗估工作量。
+**判定标准**：没有可验证的环境、或者收益低于维护成本，就先不碰。
+
+| # | 项目 | Go 侧 | 现状 | 为什么现在不做 | 开工前提 | 粗估 |
+|---|---|---|---|---|---|---|
+| N1 | **UDP 加速 / 断线重连 / attach** | `udp.go`、`forward_udp.go`、`mux_*`、`attach.go`、`waypipe.go` | ⬜ 只做了相邻部分：`--dns`（`src/dnsq.rs`）、`-O check/exit/stop`（`src/mux.rs`） | 协议本体在外部 `trzsz/tsshd` 模块，Rust 侧尚无实现 | 先完成 `tsshd/RUST_PORT_PLAN.md` 的 M0–M8；需要能跑 Go `tsshd` 的服务器 + `tc netem` 弱网环境 | 55–75 人日（TCP 后端 15、KCP 10–15、QUIC 6–8、输出重绘 6–8，其余为会话/转发/rekey） |
+| N2 | **`-M` 起 ControlMaster + 走 socket 登录** | `ctrl_unix.go`、`mux_proto.go` | 🟡 `-S`/`-O` 的 `check`/`exit`/`stop` 已通；`-M` 仍拦 | 需要 `C_NEW_SESSION`/`C_PROXY`/转发整套 + OpenSSH `NewControlClientConn`，且必须有真实 master 才能验 | 一台装了 OpenSSH 客户端的机器 + 一台服务器；`-O` 的其它子命令要转交本机 `ssh` 也在此项 | 8–12 人日 |
+| N3 | **`Match` / `CanonicalizeHostname` 自实现** | `config.go`（走 Go 的 config fork） | 🟡 打开 `UseOpenSSHConfig` 时由 `ssh -G` 覆盖，未打开时忽略 `Match` | 需要两趟解析（先取 host/user，再据此决定 `Match` 块），影响面在 `resolve()` 主路径上 | 无环境门槛，纯逻辑；可单测 | 3–5 人日 |
+| N4 | **DNSSEC 校验（SSHFP 才可信）** | `dns.go` 的 `validateSSHFPDNSSEC` 等 | 🟡 DNS 查询/SSHFP 解析已做，缺 DNSSEC 链验证 | 需要 RSA/ECDSA 验签 + IANA 根信任锚 + NSEC 否定证明；没有它 SSHFP 只能提示、不能自动信任 | 允许拉取 crypto 相关 crate；最好有能出 DNSSEC 的 DNS 环境 | 6–8 人日 |
+| N5 | **Kerberos (GSSAPI) 认证** | `krb5.go`、`internal/krb5`（约 340 行） | ⬜ | 需要 GSSAPI 库与 KDC 环境，跨平台差异大 | 一台有 KDC 的测试环境；Rust 侧 GSSAPI 绑定选型（`libgssapi` / 手写 SPNEGO） | 5–7 人日 |
+| N6 | **Pageant（Windows  PuTTY agent）** | `agent_windows.go` 的一部分 | 🟡 已支持 Windows 命名管道 agent；Pageant 的窗口消息协议未做 | 只在用 PuTTY 套件的 Windows 上才有意义，验证需要装 Pageant | Windows 机器 + Pageant | 2–3 人日 |
+| N7 | **iTerm2 / Windows Terminal 终端管理器（多选开窗口）** | `tmgr_iterm2.go`、`tmgr_wt.go` | 🟡 tmux 已通（`src/tmgr.rs`）；这两个返回 nil | iTerm2 走它的 Python API、WT 走 `wt.exe` 命令行，只能在对应平台验证 | macOS 上装 iTerm2；Windows 11 + Windows Terminal | iTerm2 3–4、WT 2–3 人日 |
+| N8 | **`tmux -CC` 控制模式** | `tmuxcc.go` 210 行 | ⬜ | 属于 tsshd 侧能力（Go 版在 tsshd 里），且要在真 tmux 控制模式下验 | 与 N1 一起做才完整 | 3–5 人日 |
+| N9 | **老 Windows（无 VT）控制台降级** | `sttyMakeRaw`/`sttyReset`/`sttySize`、`sttyExecutable`、`injectConsoleSpace`/`makeSpaceKeyEvent` | ⬜ | Win10 1809+ 默认有 VT，这条链只为 Windows 7/8 存在；本机无法验证 | 一台 Windows 7/8 或关掉 VT 的虚拟机 | 4–6 人日 |
+| N10 | **`terminalController` 的后台监视循环** | `term_unix.go` 的 `run()`、`onForeground` 回调 | 🟡 已有 `is_foreground()`、挂起/恢复时交还与重设 raw | 需要真实 tty 反复 `Ctrl+Z`/`fg`/切前后台才能验证；缺失时最坏情况是切回前台后 raw 状态不对 | 手动在 tmux/终端切前后台验证 | 2–3 人日 |
+| N11 | **Windows 终端尺寸用事件而非轮询** | `term_windows.go` 的 `WINDOW_BUFFER_SIZE_EVENT` | 🟡 现在 200ms 轮询 | 轮询能用；改成事件要和会话读线程共享 `CONIN$` 句柄，风险大于收益 | 能稳定复现尺寸变化的 Windows 环境 | 2–3 人日 |
+| N12 | **`isNoGUI` 的 darwin 分支** | `util_darwin.go`（`ioreg` 查 GUI 能力） | 🟡 Linux/Windows 已做 | 只能在 macOS 上验 | macOS 机器 | 0.5–1 人日 |
+
+**已在别处立项**：N1 的依赖 `tsshd` 的 Rust 移植 —— 见 `C:\Users\dev\Documents\code\tsshd\RUST_PORT_PLAN.md`（M0–M8，约 55–75 人日，先做客户端半边）。
+
+**明确不做**（不是“以后做”，是刻意不做）：
+
+- `UpdateHostKeys`：Go 版 tssh 自己也没实现，不构成对齐缺口；
+- `tools` 里 Go 用 bubbletea 写的输入框（`textInputModel`/`passwordModel`）：功能已由行式提示等价实现，不值得引入 UI 框架；
+- tsshd 的 gomobile 绑定、goreleaser/debian 打包、本地 echo 与行编辑（上游写明 Not Planned）。
+
+**恢复开发时的入口**：先看 N3（纯逻辑、无环境门槛），再做 N10/N12（小、但要有对应平台），最后才是 N2 与 N1（环境依赖最重）。
