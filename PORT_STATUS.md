@@ -37,7 +37,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 | X11 转发 | `forward_x11.go` (257)、`xauth.go` (167) | ✅ `-X`/`-Y`/`ForwardX11`/`ForwardX11Trusted`/`ForwardX11Timeout`/`XAuthLocation`：`xauth generate\|list` 取真实 cookie、发给服务器的是假 cookie、首个 X11 通道上原地改写并转发到本地 X 服务器；无 xauth 时按 Go 规则降级为假 cookie（trusted 或 Windows/macOS） | `src/x11.rs` |
 | UDP 加速 / 断线重连 | `udp.go` (600)、`forward_udp.go` (508)、`mux_proxy.go` (1043)、`mux_proto.go` (332)、`mux_master.go` (288)、`mux_ctrl.go` (142)、`attach.go` (369)、`waypipe.go` (208)、`dns.go` (632) | ⬜ 合计约 **4,100 行**，`--udp/--kcp/--quic/--attach/--tsshd-*`、自定义 DNS | — |
 | trzsz 集成 | `trzsz.go` (165)、`tools_upload.go` (96) | ✅ pty 会话经 `TrzszFilter`（含隧道，zellij/tmux 可用）、`--upload-file`/`--download-path`/`--zmodem`/`--osc52`；`~/.tssh.conf` 的上传/下载/进度条选项已接线 | `src/session.rs`、`src/bridge.rs` |
-| 终端复用集成 | `tmgr.go` (71)、`tmgr_tmux.go` (195)、`tmgr_iterm2.go` (154)、`tmgr_wt.go` (161)、`tmuxcc.go` (210)、`notif.go` (465) | ⬜ 标题/标签、`tmux -CC`、桌面通知 | — |
+| 终端复用集成 | `tmgr.go` (71)、`tmgr_tmux.go` (195)、`tmgr_iterm2.go` (154)、`tmgr_wt.go` (161)、`tmuxcc.go` (210)、`notif.go` (465) | 🟡 `src/tmgr.rs`：tmux 多选已通（`TMUX` 环境 + `tmux` 可执行才启用；`tmgr::available()` 决定选择器能否标记）；`Space`/`x` 标记、`o` 反选、`Ctrl+Space` 全选；确认后 `Default` 打开——≤36 个用近方形 pane 网格（`splitw -l/-p` 按 tmux 3.1 分版本、回写 `#{pane_id}`、逐格 `selectp`），否则/显式指定用窗口（`renamew` + `neww -n`），命令行按 sh 规则重新引用并把关键字换成别名。**缺** iTerm2（macOS Python API）、Windows Terminal、`tmux -CC`、`notif.go`（连接丢失倒计时，依赖 UDP 模块）；标题/`SetTerminalTitle` 早已有 | `src/tmgr.rs`、`src/picker.rs` |
 | 工具命令 | `tools.go` (496)、`tools_install.go` (600)、`tools_new_host.go` (200)、`tools_enc_secret.go` (47)、`tools_list_hosts.go` (43) | 🟡 `--list-hosts`、**`--enc-secret`**（AES-256-GCM 编码，密钥与 Go 相同，互相可解）、`enc<Key>`/`<Key>Command`/`<Key>` 三级密钥查找（`encPassword`、`ExpectSendPass` 等）。**`--install-trzsz`/`--install-tsshd`**（探测远端 `uname`、取最新版本或 `--trzsz-version`、下载或 `--trzsz-bin-path` 本地包、解包出二进制、tar 流式上传到 `--install-path`、验证 `-v`、重复执行幂等）；**`--new-host`**（逐步提示：配置路径/别名`(查重)`/主机`(解析校验)`/端口`(试连校验)`/用户/可选密码，追加 Host 块；密码写成 `#!! encPassword`，并新增 `#!!` 扩展行的解析使这些值生效）；**缺 tools 的进度条与 TUI 交互** | `src/bin/tssh.rs`、`src/secret.rs`、`src/config.rs`、`src/install.rs`、`src/newhost.rs` |
 | 自动化 | `expect.go` (572) | 🟡 `ExpectCount`/`ExpectTimeout`、`ExpectPattern*`（glob，对转义后的输出）、`ExpectRegex*`（正则，对原始字节）、`ExpectSendPass*`/`ExpectSendText*`（`\r\n\t\\`、`\|` 分段）、**`ExpectSendTotp*`/`ExpectSendOtp*`**（RFC 6238 六位码；命令的 stdout，`%q` 换成匹配到的输出）、**`ExpectSendEncTotp*`/`ExpectSendEncOtp*`**、**`ExpectCaseSendPass*`/`ExpectCaseSendText*`**（每步可重复，`pattern send`，对转义输出流实时匹配、发完清缓冲）、`ExpectSleepMS`、`ExpectPassSleep`（each/enter）；发送优先级同 Go：Pass → Text → EncTotp → EncOtp → Totp → Otp。**捕获组已对齐**（`ExpectRegex*` 的 `%{1}`/`%{name}` 可供后续 `ExpectSendText*`/`ExpectCaseSendText*` 与 `ExpectRegex*` 自身使用；编号跨步骤累加、命名可被覆盖，同 Go 的 `saveCaptures`） | `src/expect.rs` |
 | 平台工具 | `util_unix.go` (87)、`util_windows.go` (129)、`util_darwin.go` (132)、`internal/ssh/bcrypt_pbkdf.go` (82) | 🟡 `expand_home`、`current_user`、`isSshTmuxEnv` 未做 | `src/config.rs` |
@@ -75,7 +75,7 @@ Rust 侧（仓库根）：**17 个文件 / 5,166 行**（含中英文案、注�
 6. ✅ `--expect`（匹配、发送、TOTP/OTP、CaseSend、捕获组都已对齐）
 7. 🟡 tools 子命令（`--list-hosts`/`--enc-secret`/`--install-*`/`--new-host` 都已可用，缺进度条与 TUI 交互）
 8. ✅ X11（424 行）
-9. ⬜ 终端复用与通知（约 1,250 行）
+9. 🟡 终端复用与通知（tmux 多选/多 pane 已通；缺 iTerm2、Windows Terminal、`tmux -CC`、桌面通知）
 10. ⬜ Kerberos / OTP / 证书 / agent 转发（约 1,100 行）
 11. ⬜ UDP 加速、attach、mux、DNS（约 4,100 行，最大一块）
 

@@ -20,6 +20,7 @@ pub mod secret;
 pub mod session;
 pub mod ssh;
 pub mod termctl;
+pub mod tmgr;
 pub mod tokens;
 pub mod userconf;
 pub mod version;

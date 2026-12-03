@@ -124,9 +124,16 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
                 anyhow::bail!("no destination given (try `tssh --help`)");
             }
             let items = host_items(&config, &args);
-            let style = tssh::picker::PickerStyle::from_user_config(user_config);
+            let mut style = tssh::picker::PickerStyle::from_user_config(user_config);
+            // Go only offers marking hosts when a terminal manager can open them.
+            style.multi_select = tssh::tmgr::available();
             match tssh::picker::pick(items, style)? {
                 tssh::picker::Choice::Host(host) => host,
+                // `Space`/`x`: one pane or window per marked host, then done.
+                tssh::picker::Choice::Hosts(hosts) => {
+                    tssh::tmgr::open_terminals(&hosts, tssh::tmgr::OpenType::Default);
+                    return Ok(0);
+                }
                 tssh::picker::Choice::Cancelled => return Ok(0),
             }
         }

@@ -91,6 +91,8 @@ impl Item {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Choice {
     Host(String),
+    /// Several hosts were marked (`Space`/`x`), Go's multi-select.
+    Hosts(Vec<String>),
     Cancelled,
 }
 
@@ -110,6 +112,12 @@ pub enum Key {
     EraseKeys,
     ToggleSearch,
     ToggleHelp,
+    /// `Space` / `x`: mark or unmark this host (needs a terminal manager).
+    ToggleSelect,
+    /// `Ctrl+Space`: mark everything on screen.
+    SelectAll,
+    /// `o`: swap marked and unmarked on screen.
+    SelectOpposite,
     Backspace,
     Char(char),
 }
@@ -155,6 +163,7 @@ impl Key {
             KeyCode::Backspace => Key::Backspace,
             KeyCode::Char('/') => Key::ToggleSearch,
             KeyCode::Char('?') => Key::ToggleHelp,
+            KeyCode::Char(' ') => Key::ToggleSelect,
             KeyCode::Char(ch) => Key::Char(ch),
             _ => return None,
         };
@@ -173,6 +182,10 @@ fn navigation_char(ch: char) -> Option<Key> {
         'g' => Key::Home,
         'G' => Key::End,
         'e' | 'E' => Key::EraseKeys,
+        'x' | 'X' => Key::ToggleSelect,
+        'o' | 'O' => Key::SelectOpposite,
+        // Browsers send Ctrl+Space as NUL; Go binds it to "select all".
+        '\0' => Key::SelectAll,
         _ => return None,
     })
 }
@@ -181,6 +194,8 @@ fn navigation_char(ch: char) -> Option<Key> {
 #[derive(Debug, Default)]
 pub struct PickerModel {
     items: Vec<Item>,
+    /// Go: marking hosts is only offered when a terminal manager can open them.
+    multi_select: bool,
     /// Indices into `items` that match the query.
     matches: Vec<usize>,
     selected: usize,
@@ -200,6 +215,13 @@ impl PickerModel {
         };
         model.refilter();
         model
+    }
+
+    /// Turns on Go's multi-select (`Space`/`x`/`o`), which only makes sense when
+    /// a terminal manager can open the marked hosts.
+    pub fn with_multi_select(mut self, multi_select: bool) -> Self {
+        self.multi_select = multi_select;
+        self
     }
 
     pub fn query(&self) -> &str {
@@ -284,9 +306,18 @@ impl PickerModel {
             };
         }
         match key {
-            Key::Confirm => Some(match self.selected_host() {
-                Some(host) => Choice::Host(host),
-                None => Choice::Cancelled,
+            Key::Confirm => Some(if self.multi_select {
+                let marked = self.marked_hosts();
+                match marked.len() {
+                    0 => self.selected_host().map_or(Choice::Cancelled, Choice::Host),
+                    1 => Choice::Host(marked[0].clone()),
+                    _ => Choice::Hosts(marked),
+                }
+            } else {
+                match self.selected_host() {
+                    Some(host) => Choice::Host(host),
+                    None => Choice::Cancelled,
+                }
             }),
             Key::Quit => Some(Choice::Cancelled),
             Key::Escape => Some(Choice::Cancelled),
@@ -319,9 +350,36 @@ impl PickerModel {
                 self.query.clear();
                 self.refilter();
             }
+            Key::ToggleSelect => {
+                if let Some(&index) = self.matches.get(self.selected) {
+                    self.items[index].selected = !self.items[index].selected;
+                }
+            }
+            Key::SelectAll => self.mark_visible(true),
+            Key::SelectOpposite => {
+                for &index in &self.matches.clone() {
+                    self.items[index].selected = !self.items[index].selected;
+                }
+            }
             _ => {}
         }
         None
+    }
+
+    /// Marks or unmarks every host currently listed.
+    fn mark_visible(&mut self, selected: bool) {
+        for &index in &self.matches {
+            self.items[index].selected = selected;
+        }
+    }
+
+    /// The marked hosts, in list order; empty when nothing was marked.
+    pub fn marked_hosts(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|item| item.selected)
+            .map(|item| item.alias.clone())
+            .collect()
     }
 
     fn select(&mut self, index: usize) {
@@ -390,6 +448,8 @@ pub struct PickerStyle {
     pub detail_items: Vec<Field>,
     /// `PromptSearchPointer = pipe`: a blinking pipe instead of the icon.
     pub search_pointer: Option<String>,
+    /// Go multi-select is only offered when a terminal manager exists.
+    pub multi_select: bool,
     /// `PromptDefaultMode = search`: start in search mode.
     pub default_mode_search: bool,
     /// A keyword the picker opens with (Go `predictDestination`).
@@ -408,6 +468,7 @@ impl Default for PickerStyle {
             selected_icon: "✔".to_string(),
             detail_items: Field::ALL.to_vec(),
             search_pointer: None,
+            multi_select: false,
             default_mode_search: false,
             initial_query: None,
             colors: HashMap::new(),
@@ -864,7 +925,8 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     // how many rows to move down first, e.g. `TSSH_PICKER_DUMP=3`;
     // `TSSH_PICKER_SEARCH=rock` also enters search mode with that query.
     if let Some(value) = std::env::var_os("TSSH_PICKER_DUMP") {
-        let mut model = PickerModel::new(items, style.page_size);
+        let mut model =
+            PickerModel::new(items, style.page_size).with_multi_select(style.multi_select);
         let downs: usize = value.to_string_lossy().parse().unwrap_or(0);
         for _ in 0..downs {
             model.on_key(Key::Down);
@@ -888,7 +950,7 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
         anyhow::bail!("cannot show the host list: no terminal");
     }
 
-    let mut model = PickerModel::new(items, style.page_size);
+    let mut model = PickerModel::new(items, style.page_size).with_multi_select(style.multi_select);
     // `PromptDefaultMode = search` / a predicted keyword opens in search mode.
     enter_search_mode(&mut model, &style);
     enable_raw_mode()?;
@@ -904,6 +966,7 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     let mut stdout = std::io::stdout();
     match &outcome {
         Ok(Choice::Host(host)) => writeln!(stdout, "{host}")?,
+        Ok(Choice::Hosts(hosts)) => writeln!(stdout, "{}", hosts.join(" "))?,
         _ => writeln!(stdout)?,
     }
     stdout.flush()?;
@@ -1463,5 +1526,87 @@ mod layout_tests {
         assert_eq!(Layout::parse(Some("simple")), Layout::Simple);
         assert_eq!(Layout::parse(Some("Table")), Layout::Table);
         assert_eq!(Layout::parse(Some("nonsense")), Layout::Tiny);
+    }
+}
+
+#[cfg(test)]
+mod multi_select_tests {
+    use super::*;
+
+    fn model() -> PickerModel {
+        let mut items = Vec::new();
+        for alias in ["web01", "web02", "db01"] {
+            items.push(Item::new(alias));
+        }
+        PickerModel::new(items, 10).with_multi_select(true)
+    }
+
+    /// `Space`/`x` marks the highlighted host; `Enter` then returns all marks.
+    #[test]
+    fn marking_hosts_returns_them_on_confirm() {
+        let mut model = model();
+        assert_eq!(model.marked_hosts(), Vec::<String>::new());
+        model.on_key(Key::ToggleSelect);
+        assert_eq!(model.marked_hosts(), vec!["web01".to_string()]);
+        model.on_key(Key::Down);
+        model.on_key(Key::Char('x'));
+        assert_eq!(
+            model.marked_hosts(),
+            vec!["web01".to_string(), "web02".to_string()]
+        );
+        assert_eq!(
+            model.on_key(Key::Confirm),
+            Some(Choice::Hosts(vec!["web01".into(), "web02".into()]))
+        );
+    }
+
+    /// One mark behaves like a plain pick, like Go's `len(hosts) < 2` check.
+    #[test]
+    fn a_single_mark_confirms_one_host() {
+        let mut model = model();
+        model.on_key(Key::ToggleSelect);
+        assert_eq!(
+            model.on_key(Key::Confirm),
+            Some(Choice::Host("web01".to_string()))
+        );
+        // Unmarking falls back to the highlighted row.
+        model.on_key(Key::ToggleSelect);
+        assert_eq!(
+            model.on_key(Key::Confirm),
+            Some(Choice::Host("web01".to_string()))
+        );
+    }
+
+    #[test]
+    fn select_all_and_opposite_work_on_the_visible_rows() {
+        let mut model = model();
+        model.on_key(Key::ToggleSearch);
+        for ch in "web".chars() {
+            model.on_key(Key::Char(ch));
+        }
+        model.on_key(Key::SelectAll);
+        assert_eq!(
+            model.marked_hosts(),
+            vec!["web01".to_string(), "web02".to_string()]
+        );
+        model.on_key(Key::SelectOpposite);
+        assert_eq!(model.marked_hosts(), Vec::<String>::new());
+        model.on_key(Key::SelectOpposite);
+        assert_eq!(model.marked_hosts().len(), 2);
+    }
+
+    /// Without a terminal manager Go never offers marking, so Enter ignores it.
+    #[test]
+    fn marking_is_disabled_without_a_terminal_manager() {
+        let mut items = Vec::new();
+        for alias in ["web01", "web02"] {
+            items.push(Item::new(alias));
+        }
+        let mut model = PickerModel::new(items, 10);
+        model.on_key(Key::ToggleSelect);
+        assert_eq!(
+            model.on_key(Key::Confirm),
+            Some(Choice::Host("web01".to_string()))
+        );
     }
 }
