@@ -35,6 +35,8 @@ pub struct SessionOptions {
     pub subsystem: bool,
     /// `Expect*` interactions, run once the shell has started.
     pub expect: Option<crate::expect::ExpectConfig>,
+    /// Go `--relay`, or "no GUI": serve trzsz as a relay for the real client.
+    pub relay: bool,
     /// What `%h`, `%p`, `%{name}` and friends expand to inside `Expect*`.
     pub expect_tokens: crate::tokens::Tokens,
     /// `--upload-file`: queued for the next upload trigger (`tssh -U`).
@@ -587,6 +589,31 @@ impl FilterPump {
             options.escape,
             escape_quit,
         ));
+
+        // Go `trzsz.go`: `--relay`, or no GUI (a jump host, docker, tmux over
+        // ssh), runs the relay half of the protocol instead of the client half.
+        if options.relay {
+            let relay = trzsz::relay::TrzszRelay::new(trzsz::relay::TmuxMode::NoTmux, cols as i32);
+            let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let alive_thread = std::sync::Arc::clone(&alive);
+            let thread = std::thread::spawn(move || {
+                relay.run(
+                    client_in,
+                    Box::new(std::io::stdout()),
+                    Box::new(ChannelWriter::new(requests_tx)),
+                    Box::new(ChannelReader::new(inbound_rx)),
+                );
+                relay.close();
+                alive_thread.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            return Ok(Self {
+                inbound: Some(inbound_tx),
+                requests: requests_rx,
+                thread: Some(thread),
+                alive,
+            });
+        }
+
         let mut filter = TrzszFilter::new(
             client_in,
             Box::new(std::io::stdout()),

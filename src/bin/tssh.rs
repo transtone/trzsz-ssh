@@ -263,6 +263,9 @@ fn run(mut args: Args) -> anyhow::Result<i32> {
                     |key| config.ex_option(&destination, &args, key),
                     |key| config.ex_options(&destination, &args, key),
                 ),
+                // Go `trzsz.go`: `--relay` wins, otherwise a session with no GUI
+                // (jump host, docker, tmux over ssh) relays for the real client.
+                relay: args.relay || (!args.client && tssh::envcheck::is_no_gui()),
                 expect_tokens: tssh::tokens::Tokens {
                     host: host.host_name.clone(),
                     port: host.port,

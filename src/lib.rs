@@ -6,6 +6,7 @@ pub mod config;
 pub mod console;
 pub mod destination;
 pub mod effective;
+pub mod envcheck;
 pub mod escape;
 pub mod expect;
 pub mod forward;
