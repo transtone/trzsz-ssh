@@ -777,6 +777,10 @@ impl FilterPump {
                 enable_drag_file: options.drag_file,
                 enable_osc52: options.osc52,
                 terminal_columns: cols as u16,
+                // Go `TrzszOptions.Timeout`: without a client-side deadline a
+                // dead tunnel blocks a read forever (the server's CFG, which
+                // carries its own timeout, never arrives).
+                timeout: std::time::Duration::from_secs(20),
             },
         );
 
