@@ -574,17 +574,29 @@ async fn open_tunnel(
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
                     _ => {}
                 },
-                Some(chunk) = out_rx.recv() => {
-                    if std::env::var("TRZSZ_DEBUG").is_ok() {
-                        eprintln!("tssh: tunnel -> {} bytes", chunk.len());
+                // `None` means the local side of the tunnel is gone (the transfer
+                // finished, or the trzsz client gave up on the handshake). Leaving
+                // this branch disabled used to keep the channel open forever: the
+                // remote `trz`/`tsz` only accepts one tunnel connection per run, so
+                // a leaked one made the next attempt report "cannot open the tunnel port"
+                // with nothing on the wire to explain it.
+                chunk = out_rx.recv() => match chunk {
+                    Some(chunk) => {
+                        if std::env::var("TRZSZ_DEBUG").is_ok() {
+                            eprintln!("tssh: tunnel -> {} bytes", chunk.len());
+                        }
+                        if channel.data(&chunk[..]).await.is_err() {
+                            break;
+                        }
                     }
-                    if channel.data(&chunk[..]).await.is_err() {
-                        break;
-                    }
+                    None => break,
                 }
             }
         }
+        // Tell the server the tunnel is over, then close; dropping alone leaves
+        // the remote side waiting on a connection nobody will use.
         let _ = channel.eof().await;
+        let _ = channel.close().await;
     });
 
     Ok(crate::bridge::Bridge {
@@ -631,9 +643,31 @@ fn tunnel_connector(
 
 /// Copies between the local socket and the ssh channel until either ends.
 fn pump_tunnel(listener: std::net::TcpListener, bridge: crate::bridge::Bridge) {
-    let Ok((socket, _)) = listener.accept() else {
+    // The trzsz client gives its connector one second; if it never dials, this
+    // thread must not sit in `accept()` forever holding the ssh channel open
+    // (the remote `trz`/`tsz` takes one tunnel connection per run, so a leaked
+    // one breaks the next attempt).
+    let Ok(()) = listener.set_nonblocking(true) else {
         return;
     };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    if std::env::var("TRZSZ_DEBUG").is_ok() {
+                        eprintln!("tssh: the trzsz tunnel was never dialled, closing it");
+                    }
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return,
+        }
+    };
+    // Back to blocking: the pump below reads from it synchronously.
+    let _ = socket.set_nonblocking(false);
     let Ok(mut socket_reader) = socket.try_clone() else {
         return;
     };
