@@ -460,20 +460,30 @@ pub async fn run(
                 // this loop, or the session freezes with no output and dead keys.
                 let handle = Arc::clone(&handle);
                 tokio::spawn(async move {
-                    let bridge = tokio::time::timeout(
-                        Duration::from_secs(10),
-                        open_tunnel(&handle, port),
-                    )
-                    .await
-                    .unwrap_or_else(|_| {
-                        eprintln!("tssh: the tunnel port {port} did not open in time");
-                        None
-                    });
+                    let mut bridge = None;
+                    let mut reason = String::new();
+                    // The trzsz client waits one second, so a retry only makes
+                    // sense if it is cheap: the refusal is a single round trip.
+                    for attempt in 0..2 {
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            open_tunnel(&handle, port),
+                        )
+                        .await
+                        {
+                            Ok(Ok(opened)) => {
+                                bridge = Some(opened);
+                                break;
+                            }
+                            Ok(Err(err)) => reason = format!("{err:#}"),
+                            Err(_) => reason = format!("no answer within 5s (attempt {})", attempt + 1),
+                        }
+                    }
                     if bridge.is_none() {
                         eprintln!(
-                            "tssh: cannot open the tunnel port {port} on the server; \
-                             a file transfer inside tmux/zellij needs it, so run `trz`/`tsz` \
-                             outside the multiplexer if the transfer stalls"
+                            "\r\ntssh: cannot open the trzsz tunnel port {port}: {reason}\r\n\
+                             a transfer inside tmux/zellij needs that tunnel, so run `trz`/`tsz` \
+                             outside the multiplexer if it stalls"
                         );
                     }
                     let _ = reply.send(bridge);
@@ -535,13 +545,16 @@ fn terminal_size() -> (u32, u32) {
 async fn open_tunnel(
     handle: &russh::client::Handle<crate::ssh::ClientHandler>,
     port: u16,
-) -> Option<crate::bridge::Bridge> {
+) -> anyhow::Result<crate::bridge::Bridge> {
     use russh::ChannelMsg;
 
+    // The reason matters: "nothing listens on the port" and "the server refused
+    // the channel" look identical on screen otherwise, and the transfer hangs
+    // either way inside tmux/zellij.
     let mut channel = handle
         .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 0)
         .await
-        .ok()?;
+        .map_err(|err| anyhow::anyhow!("direct-tcpip 127.0.0.1:{port} refused: {err}"))?;
     let (in_tx, in_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
 
@@ -574,7 +587,7 @@ async fn open_tunnel(
         let _ = channel.eof().await;
     });
 
-    Some(crate::bridge::Bridge {
+    Ok(crate::bridge::Bridge {
         incoming: in_rx,
         outgoing: out_tx,
     })
