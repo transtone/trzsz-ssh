@@ -455,11 +455,29 @@ pub async fn run(
                 }
             }
             Some((port, reply)) = tunnel_rx.recv() => {
-                let bridge = open_tunnel(&handle, port).await;
-                if bridge.is_none() {
-                    eprintln!("tssh: cannot open the tunnel port {port} on the server");
-                }
-                let _ = reply.send(bridge);
+                // Open the channel on a task: an unanswered `direct-tcpip` request
+                // (a stalled server, a port nobody listens on) must never block
+                // this loop, or the session freezes with no output and dead keys.
+                let handle = Arc::clone(&handle);
+                tokio::spawn(async move {
+                    let bridge = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        open_tunnel(&handle, port),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        eprintln!("tssh: the tunnel port {port} did not open in time");
+                        None
+                    });
+                    if bridge.is_none() {
+                        eprintln!(
+                            "tssh: cannot open the tunnel port {port} on the server; \
+                             a file transfer inside tmux/zellij needs it, so run `trz`/`tsz` \
+                             outside the multiplexer if the transfer stalls"
+                        );
+                    }
+                    let _ = reply.send(bridge);
+                });
             }
         }
     }
@@ -576,8 +594,23 @@ fn tunnel_connector(
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let local = listener.local_addr().ok()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-        requests.send((port, reply_tx)).ok()?;
-        let bridge = reply_rx.recv_timeout(Duration::from_secs(15)).ok()??;
+        if requests.send((port, reply_tx)).is_err() {
+            eprintln!("tssh: the session is gone, no tunnel for port {port}");
+            return None;
+        }
+        // The trzsz client gives a connector one second before it falls back to
+        // the terminal stream; waiting longer only hides the failure (inside
+        // tmux/zellij that fallback stalls with no message at all).
+        let bridge = match reply_rx.recv_timeout(Duration::from_millis(900)) {
+            Ok(bridge) => bridge?,
+            Err(_) => {
+                eprintln!(
+                    "tssh: the tunnel to 127.0.0.1:{port} did not open in time; a transfer \
+                     inside tmux/zellij needs it — run `trz`/`tsz` outside the multiplexer"
+                );
+                return None;
+            }
+        };
         std::thread::spawn(move || pump_tunnel(listener, bridge));
         std::net::TcpStream::connect(local).ok()
     })
