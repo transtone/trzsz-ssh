@@ -12,10 +12,18 @@
 //! legacy bytes, so `VK_BACK` arrives as `0x08` (a multiplexer reads that as
 //! `Ctrl-h`) and the arrows arrive as scan codes.
 //!
-//! The one place the port deviates: the VT *input* bit is switched per mode
-//! rather than left on for the whole process. Go's picker (`promptui` over
-//! `readline`) consumes VT bytes, this one reads console events through
-//! crossterm, and those two want the bit set differently.
+//! Two deviations from Go:
+//!
+//! * `DISABLE_NEWLINE_AUTO_RETURN` is **cleared**, not set. Go sets it and then
+//!   writes `\r\n` by hand everywhere; this port writes plain `\n` through
+//!   `println!`/`writeln!`, and with the bit set every such line fell one column
+//!   short of a carriage return — the login output arrived as a staircase.
+//!   Clearing it makes `\n` behave like `\r\n`, and the server's own `\r\n`
+//!   only adds a harmless extra CR.
+//! * the VT *input* bit is switched per mode rather than left on for the whole
+//!   process. Go's picker (`promptui` over `readline`) consumes VT bytes, this
+//!   one reads console events through crossterm, and those two want the bit set
+//!   differently.
 
 /// Applies the process-wide console setup and restores it when dropped.
 pub struct ConsoleSetup {
@@ -102,9 +110,12 @@ unsafe fn apply_windows() -> WindowsSaved {
     unsafe {
         if GetConsoleMode(out, &mut mode) != 0 {
             saved.output_mode = Some(mode);
+            // Auto return **on** (the bit cleared): our own writes use plain
+            // `\n`, and Go's habit of writing `\r\n` everywhere is what made
+            // setting the bit work there.
             SetConsoleMode(
                 out,
-                mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING | DISABLE_NEWLINE_AUTO_RETURN,
+                (mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) & !DISABLE_NEWLINE_AUTO_RETURN,
             );
         }
         saved.in_cp = Some(GetConsoleCP());

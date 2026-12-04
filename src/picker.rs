@@ -881,7 +881,9 @@ fn frame_output(previous: usize, lines: &[String]) -> String {
 
 impl Screen {
     fn draw(&mut self, lines: &[String]) -> std::io::Result<()> {
-        let mut out = std::io::stdout();
+        // Go draws the picker on **stderr** (`Stdout: &bellFilter{os.Stderr}`),
+        // so a redirected stdout stays clean.
+        let mut out = std::io::stderr();
         out.write_all(frame_output(self.drawn, lines).as_bytes())?;
         out.flush()?;
         self.drawn = lines.len();
@@ -890,7 +892,7 @@ impl Screen {
     }
 
     fn erase(&mut self) {
-        let mut out = std::io::stdout();
+        let mut out = std::io::stderr();
         if self.drawn > 1 {
             let _ = write!(out, "\r\x1b[{}A", self.drawn - 1);
         }
@@ -962,15 +964,31 @@ pub fn pick(items: Vec<Item>, style: PickerStyle) -> anyhow::Result<Choice> {
     let outcome = event_loop(&mut model, lang, &style);
     disable_raw_mode()?;
 
-    // Leave the choice on a plain line, like Go does.
-    let mut stdout = std::io::stdout();
+    // Go `prompt.go`: the chosen aliases go to **stderr**, in green, each with
+    // the selected icon and a CRLF — so `tssh > file` captures only the session,
+    // and the line starts at column 0 on a console without auto return.
+    let mut stderr = std::io::stderr();
     match &outcome {
-        Ok(Choice::Host(host)) => writeln!(stdout, "{host}")?,
-        Ok(Choice::Hosts(hosts)) => writeln!(stdout, "{}", hosts.join(" "))?,
-        _ => writeln!(stdout)?,
+        Ok(Choice::Host(host)) => write_selection(&mut stderr, &style, std::slice::from_ref(host))?,
+        Ok(Choice::Hosts(hosts)) => write_selection(&mut stderr, &style, hosts)?,
+        _ => {}
     }
-    stdout.flush()?;
+    stderr.flush()?;
     outcome
+}
+
+/// `✔ web01` in Go's green, one line per chosen host.
+fn write_selection(
+    out: &mut impl Write,
+    style: &PickerStyle,
+    hosts: &[String],
+) -> std::io::Result<()> {
+    let reset = "\x1b[0m";
+    let tint = style.color("active_selected");
+    for host in hosts {
+        write!(out, "{tint}{} {host}{reset}\r\n", style.selected_icon)?;
+    }
+    Ok(())
 }
 
 fn event_loop(model: &mut PickerModel, lang: Lang, style: &PickerStyle) -> anyhow::Result<Choice> {
