@@ -37,10 +37,10 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
-    # A cancelled job (macOS without runner minutes) still fails the run, even
-    # with `continue-on-error`; the macOS targets are therefore opt-in via a
-    # repository variable, so a skipped job leaves the run green.
-    if: ${{ matrix.os != 'macos-latest' || vars.ENABLE_MACOS == 'true' }}
+    # `matrix` is not available in a job-level `if`, so the macOS targets cannot
+    # be switched on per run here; they are left out instead. A cancelled job
+    # (macOS without runner minutes) fails the whole run even with
+    # `continue-on-error`, which is why they were dropped after v0.3.0.
     continue-on-error: ${{ matrix.experimental == true }}
     strategy:
       fail-fast: false
@@ -49,17 +49,9 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-          # macOS jobs are cancelled before they start on accounts without
-          # macOS runner minutes, so they only run when the repository sets the
-          # `ENABLE_MACOS` variable to `true` (see the `build` job's `if`).
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            experimental: true
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            experimental: true
+          # To ship macOS builds, add the two entries back here
+          # (x86_64-apple-darwin, aarch64-apple-darwin on macos-latest) once the
+          # account has macOS runner minutes.
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
