@@ -524,6 +524,16 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
+        // A shell or multiplexer on the far side may have enabled the kitty
+        // keyboard protocol (`CSI > 1 u`), which travels through the session
+        // untouched. Left on, the local terminal keeps encoding every `Ctrl` and
+        // `Alt` key as `CSI 117;5u`, and whatever runs next here (PowerShell)
+        // reads that as literal text. Terminals without the protocol ignore it.
+        if self.raw {
+            let mut out = std::io::stdout();
+            let _ = out.write_all(b"\x1b[<1u\x1b[=0;1u");
+            let _ = out.flush();
+        }
         // Order matters: the VT bit belongs to the same console mode that
         // `disable_raw_mode` restores.
         if self.vt_input {
@@ -626,7 +636,12 @@ fn tunnel_connector(
         // The trzsz client gives a connector one second before it falls back to
         // the terminal stream; waiting longer only hides the failure (inside
         // tmux/zellij that fallback stalls with no message at all).
-        let bridge = match reply_rx.recv_timeout(Duration::from_millis(900)) {
+        // The connector waits for the `direct-tcpip` channel, which is one round
+        // trip (two when the first attempt is refused and retried). The client
+        // gives the connector a few seconds, so 900 ms only failed every tunnel
+        // on a slow link — and inside zellij the tunnel is the only way a
+        // transfer survives at all.
+        let bridge = match reply_rx.recv_timeout(Duration::from_millis(2500)) {
             Ok(bridge) => bridge?,
             Err(_) => {
                 eprintln!(

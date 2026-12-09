@@ -1,6 +1,6 @@
 [package]
 name = "tssh"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "MIT"
 description = "tssh — an SSH client with trzsz file transfer support"
@@ -30,7 +30,7 @@ shlex = "2.0"
 ssh2-config = "0.5"
 tar = "0.4.46"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-util", "net", "time", "sync", "process", "signal"] }
-trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.13" }
+trzsz = { git = "https://github.com/transtone/trzsz-rust", branch = "main", version = "1.2.14" }
 unicode-width = "0.2.3"
 ureq = "2"
 windows-sys = { version = "0.101.0", features = ["Win32_Globalization", "Win32_Foundation", "Win32_System_Console"] }
