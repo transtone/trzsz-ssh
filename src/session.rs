@@ -460,32 +460,25 @@ pub async fn run(
                 // this loop, or the session freezes with no output and dead keys.
                 let handle = Arc::clone(&handle);
                 tokio::spawn(async move {
-                    let mut bridge = None;
-                    let mut reason = String::new();
-                    // The trzsz client waits one second, so a retry only makes
-                    // sense if it is cheap: the refusal is a single round trip.
-                    for attempt in 0..2 {
-                        match tokio::time::timeout(
-                            Duration::from_secs(5),
-                            open_tunnel(&handle, port),
-                        )
-                        .await
-                        {
-                            Ok(Ok(opened)) => {
-                                bridge = Some(opened);
-                                break;
-                            }
-                            Ok(Err(err)) => reason = format!("{err:#}"),
-                            Err(_) => reason = format!("no answer within 5s (attempt {})", attempt + 1),
+                    // One dial, like Go's connector: the trzsz client carries on
+                    // over the terminal stream when this fails, so a retry loop
+                    // here only delays the transfer.
+                    let bridge = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        open_tunnel(&handle, port),
+                    )
+                    .await
+                    {
+                        Ok(Ok(opened)) => Some(opened),
+                        Ok(Err(err)) => {
+                            trzsz_log(&format!("tunnel port {port}: {err:#}"));
+                            None
                         }
-                    }
-                    if bridge.is_none() {
-                        eprintln!(
-                            "\r\ntssh: cannot open the trzsz tunnel port {port}: {reason}\r\n\
-                             a transfer inside tmux/zellij needs that tunnel, so run `trz`/`tsz` \
-                             outside the multiplexer if it stalls"
-                        );
-                    }
+                        Err(_) => {
+                            trzsz_log(&format!("tunnel port {port}: no answer within 5s"));
+                            None
+                        }
+                    };
                     let _ = reply.send(bridge);
                 });
             }
@@ -512,12 +505,7 @@ struct RawGuard {
 impl RawGuard {
     fn new(raw: bool) -> Self {
         let vt_input = raw && crate::console::set_vt_input(true);
-        if std::env::var("TRZSZ_DEBUG").is_ok() {
-            eprintln!(
-                "[tssh] console: raw={raw} vt_input={vt_input} (without it Backspace is 0x08, \
-                 which a multiplexer reads as Ctrl-h)"
-            );
-        }
+        trzsz_log(&format!("console: raw={raw} vt_input={vt_input}"));
         Self { raw, vt_input }
     }
 }
@@ -542,6 +530,26 @@ impl Drop for RawGuard {
         if self.raw {
             let _ = crossterm::terminal::disable_raw_mode();
         }
+    }
+}
+
+/// Transfer diagnostics go to a file, never to the terminal.
+///
+/// The session's stdout *is* the remote terminal — inside zellij or tmux a pane
+/// another program is rendering — so a diagnostic written mid-protocol lands in
+/// the middle of that render and corrupts it. Go tssh keeps the terminal stream
+/// clean for the same reason; `TRZSZ_DEBUG=1` turns the log on.
+pub(crate) fn trzsz_log(message: &str) {
+    if std::env::var_os("TRZSZ_DEBUG").is_none() {
+        return;
+    }
+    let path = std::env::temp_dir().join("tssh-trzsz.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{message}");
     }
 }
 
@@ -574,9 +582,7 @@ async fn open_tunnel(
                 message = channel.wait() => match message {
                     Some(ChannelMsg::Data { data })
                     | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        if std::env::var("TRZSZ_DEBUG").is_ok() {
-                            eprintln!("tssh: tunnel <- {} bytes", data.len());
-                        }
+                        trzsz_log(&format!("tunnel <- {} bytes", data.len()));
                         if in_tx.send(data.to_vec()).is_err() {
                             break;
                         }
@@ -592,9 +598,7 @@ async fn open_tunnel(
                 // with nothing on the wire to explain it.
                 chunk = out_rx.recv() => match chunk {
                     Some(chunk) => {
-                        if std::env::var("TRZSZ_DEBUG").is_ok() {
-                            eprintln!("tssh: tunnel -> {} bytes", chunk.len());
-                        }
+                        trzsz_log(&format!("tunnel -> {} bytes", chunk.len()));
                         if channel.data(&chunk[..]).await.is_err() {
                             break;
                         }
@@ -623,31 +627,22 @@ fn tunnel_connector(
     requests: tokio::sync::mpsc::UnboundedSender<crate::bridge::TunnelRequest>,
 ) -> trzsz::relay::TunnelConnector {
     std::sync::Arc::new(move |port: u16| {
-        // Visible on purpose: without it there is no way to tell "the filter
-        // never saw a trigger" from "the tunnel failed" from the terminal.
-        eprintln!("\r\ntssh: trzsz tunnel to 127.0.0.1:{port}\r");
+        trzsz_log(&format!("dial 127.0.0.1:{port}"));
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
         let local = listener.local_addr().ok()?;
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         if requests.send((port, reply_tx)).is_err() {
-            eprintln!("tssh: the session is gone, no tunnel for port {port}");
+            trzsz_log(&format!("tunnel port {port}: the session is gone"));
             return None;
         }
-        // The trzsz client gives a connector one second before it falls back to
-        // the terminal stream; waiting longer only hides the failure (inside
-        // tmux/zellij that fallback stalls with no message at all).
-        // The connector waits for the `direct-tcpip` channel, which is one round
-        // trip (two when the first attempt is refused and retried). The client
-        // gives the connector a few seconds, so 900 ms only failed every tunnel
-        // on a slow link — and inside zellij the tunnel is the only way a
-        // transfer survives at all.
+        // Deliberately not Go's one second: the connector opens an ssh
+        // `direct-tcpip` channel, which costs a round trip of its own. A
+        // failure here is not fatal — the transfer falls back to the terminal
+        // stream — so the budget is generous and the wait is silent.
         let bridge = match reply_rx.recv_timeout(Duration::from_millis(2500)) {
             Ok(bridge) => bridge?,
             Err(_) => {
-                eprintln!(
-                    "tssh: the tunnel to 127.0.0.1:{port} did not open in time; a transfer \
-                     inside tmux/zellij needs it — run `trz`/`tsz` outside the multiplexer"
-                );
+                trzsz_log(&format!("tunnel port {port}: no channel within 2500ms"));
                 return None;
             }
         };
@@ -671,9 +666,7 @@ fn pump_tunnel(listener: std::net::TcpListener, bridge: crate::bridge::Bridge) {
             Ok((socket, _)) => break socket,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 if std::time::Instant::now() >= deadline {
-                    if std::env::var("TRZSZ_DEBUG").is_ok() {
-                        eprintln!("tssh: the trzsz tunnel was never dialled, closing it");
-                    }
+                    trzsz_log("the tunnel was never dialled, closing it");
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));

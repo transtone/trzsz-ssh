@@ -67,6 +67,17 @@ Rust 侧（仓库根，`src/` 含模块与单元测试）：**32 个文件 / 13,
 | `suspendProcess` | Ctrl-Z 挂起 | ✅ `src/termctl.rs`（`SIGSTOP`，Windows 同 Go 一样是空实现） |
 | `ctrl_*.go` | 信号转发与中断语义 | 🟡 仅 Ctrl-C 停止传输；`SIGTERM`/`SIGHUP` 走 Go `handleExitSignals`（先还 raw 再以 206 退出）；**缺** ControlMaster 的 `NewSession`/转发那半（`-O check/exit/stop` 已通，见下） |
 
+## 终端流纪律（2026-12，zellij 破损问题之后补的硬规矩）
+
+进程的 stdout 就是远端终端 —— 在 zellij / tmux 里那是别人正在渲染的 pane。因此：
+
+1. **诊断一律写文件**（`%TEMP%\tssh-trzsz.log`，`TRZSZ_DEBUG=1` 打开；trzsz 侧的调试在 `%TEMP%\trzsz-debug.log`）。`eprintln!` 只在会话建立前/结束后可以出现。
+2. **不取消传输**：隧道连不上就按 Go `handleTrzsz` 的语义继续走终端流，不打印教程式告警。
+3. **不为复用而重发**：服务器字节恰好转发一次（Go `detectTrzsz` 就地截断，没有回看缓冲）。
+4. **阻塞式交互（文件/目录选择器）在握手之前**（Go `downloadFiles` / `uploadFiles` 顺序）。
+
+回归：`tests/e2e/zellij_trzsz.py`（ConPTY + zellij + pyte，断言无重复 banner、无诊断泄漏、状态栏在位、双向传输完成）；trzsz 侧对应 `filter::tests::a_trigger_never_re_echoes_history`。
+
 ## 建议顺序
 
 1. ✅ ProxyJump 跳板链 / ProxyCommand

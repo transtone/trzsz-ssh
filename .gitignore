@@ -12,6 +12,7 @@
 
 *.swp
 *.swo
+*.err
 
 dist/
 vendor/
