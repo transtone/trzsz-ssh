@@ -44,3 +44,17 @@ uv run --with pywinpty --with pyte --python 3.12 python tests/e2e/zellij_trzsz.p
 ## 说明
 
 `term.py` 是 pyte 的宽容包装：zellij 会向终端发 DSR/DA/kitty 查询，pyte 的原生 handler 不接受这些调用带的 `private=True` 关键字，不包一层解析会中断。
+
+## 第二个脚本：选择器（对话框）
+
+```powershell
+$env:TRZSZ_E2E_HOST = "office"
+uv run --with pywinpty --with pyte --python 3.12 python tests/e2e/zellij_trzsz_chooser.py
+```
+
+`TRZSZ_DIALOG_CMD` 代替原生对话框（ConPTY 里没有桌面）。两个用例：
+
+- `picker-cancel`：选择器慢 3 秒后“取消”。断言：等待期间按键**仍到达远端**（`%TEMP%\tssh-trzsz.log` 里有 `-> ... DURING-PICKER`）、取消后自动回到提示符、**一次 Enter 只多一行提示符**、**一次 `ls` 就出现输出**。
+- `picker-upload`：选择器返回一个本地路径。断言上传完成、远端文件大小正确、状态栏在位。
+
+这两个用例锁的是“传输接管终端期间做阻塞交互”那类事故：对话框开着 → 服务端输出被吞、客户端按键被吃 → 看起来像卡死。
